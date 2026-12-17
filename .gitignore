@@ -38,6 +38,9 @@ whitelist.txt
 secrets.json
 /dist
 /backups/
+playwright-report/
+coverage/
+*.tsbuildinfo
 public/movingUI/
 public/QuickReplies/
 content.log
