@@ -7,13 +7,21 @@
     "noEmit": true,
     "strict": true,
     "noImplicitAny": false,
+    "noImplicitThis": false,
     "strictNullChecks": false,
+    "types": ["jquery", "jqueryui", "jquery-cropper", "jquery.transit", "select2", "toastr", "lodash"],
     "skipLibCheck": true,
     "resolveJsonModule": true,
     "esModuleInterop": true,
     "allowSyntheticDefaultImports": true,
+    "allowUmdGlobalAccess": true,
     "isolatedModules": true,
-    "useDefineForClassFields": false
+    "useDefineForClassFields": false,
+    "paths": {
+      "/script.js": ["./src/client/script.ts"],
+      "/lib.js": ["./src/client/lib.ts"],
+      "/scripts/*": ["./src/client/scripts/*"]
+    }
   },
   "include": [
     "src/shared/**/*.ts",
