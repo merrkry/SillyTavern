@@ -11,17 +11,18 @@ import {
     characters,
     event_types,
     eventSource,
+    extension_prompts,
     extension_prompt_roles,
     extension_prompt_types,
     Generate,
     getCurrentChatId,
     getExtensionPrompt,
-    getExtensionPromptMaxDepth,
     getMediaDisplay,
     getMediaIndex,
     getRequestHeaders,
     is_send_press,
     main_api,
+    MAX_INJECTION_DEPTH,
     name1,
     name2,
     resultCheckStatus,
@@ -68,7 +69,7 @@ import {
     textValueMatcher,
     uuidv4,
 } from './utils.js';
-import { countTokensOpenAIAsync, getTokenizerModel } from './tokenizers.js';
+import { countTokensOpenAIAsync, countTokensOpenAIBatchAsync, getTokenizerModel } from './tokenizers.js';
 import { isMobile } from './RossAscends-mods.js';
 import { saveLogprobsForActiveMessage } from './logprobs.js';
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
@@ -173,6 +174,29 @@ const textCompletionModels = [
 
 let biasCache = undefined;
 export let model_list = [];
+const modelListById = new Map<string, any>();
+
+function syncModelListIndex() {
+    modelListById.clear();
+    if (!Array.isArray(model_list)) {
+        return;
+    }
+    for (const model of model_list) {
+        if (model && model.id !== undefined && !modelListById.has(model.id)) {
+            modelListById.set(model.id, model);
+        }
+    }
+}
+
+export function getModelById(id: string | null | undefined) {
+    if (id === undefined || id === null) {
+        return undefined;
+    }
+    if (modelListById.size === 0 && Array.isArray(model_list) && model_list.length > 0) {
+        syncModelListIndex();
+    }
+    return modelListById.get(id);
+}
 
 export const chat_completion_sources = {
     OPENAI: 'openai',
@@ -816,22 +840,62 @@ async function populationInjectionPrompts(prompts, messages) {
         'assistant': extension_prompt_roles.ASSISTANT,
     };
 
-    const maxDepth = getExtensionPromptMaxDepth();
-    for (let i = 0; i <= maxDepth; i++) {
+    const maxDepth = MAX_INJECTION_DEPTH;
+    const activeDepths = new Set<number>();
+    const promptsByDepth = new Map<number, Prompt[]>();
+
+    for (const prompt of prompts) {
+        const depth = prompt.injection_depth;
+        if (prompt.content && typeof depth === 'number' && Number.isInteger(depth) && depth >= 0 && depth <= maxDepth) {
+            activeDepths.add(depth);
+            let list = promptsByDepth.get(depth);
+            if (!list) {
+                list = [];
+                promptsByDepth.set(depth, list);
+            }
+            list.push(prompt);
+        }
+    }
+
+    const extensionDepths = new Set<number>();
+    let hasWildcardExtensionDepth = false;
+    for (const prompt of Object.values(extension_prompts)) {
+        if (!prompt || prompt.position != extension_prompt_types.IN_CHAT || !prompt.value) {
+            continue;
+        }
+        if (prompt.depth === undefined) {
+            hasWildcardExtensionDepth = true;
+            continue;
+        }
+        const depth = prompt.depth;
+        if (typeof depth === 'number' && Number.isInteger(depth) && depth >= 0 && depth <= maxDepth) {
+            activeDepths.add(depth);
+            extensionDepths.add(depth);
+        }
+    }
+
+    const sortedDepths = hasWildcardExtensionDepth
+        ? Array.from({ length: maxDepth + 1 }, (_, i) => i)
+        : Array.from(activeDepths).toSorted((a, b) => a - b);
+
+    const separator = '\n';
+    const wrap = false;
+    const extensionPromptsOrder = '100';
+    const roles = ['system', 'user', 'assistant'];
+
+    for (const i of sortedDepths) {
         // Get prompts for current depth
-        const depthPrompts = prompts.filter(prompt => prompt.injection_depth === i && prompt.content);
+        const depthPrompts = promptsByDepth.get(i) ?? [];
+        const hasExtensionAtDepth = hasWildcardExtensionDepth || extensionDepths.has(i);
 
         const roleMessages = [];
-        const separator = '\n';
-        const wrap = false;
 
         // Group prompts by priority
-        const extensionPromptsOrder = '100';
-        const orderGroups = {
+        const orderGroups: Record<string, Prompt[]> = {
             [extensionPromptsOrder]: [],
         };
         for (const prompt of depthPrompts) {
-            const order = prompt.injection_order ?? 100;
+            const order = String(prompt.injection_order ?? 100);
             if (!orderGroups[order]) {
                 orderGroups[order] = [];
             }
@@ -844,7 +908,6 @@ async function populationInjectionPrompts(prompts, messages) {
             const orderPrompts = orderGroups[order];
 
             // Order of priority for roles (most important go lower)
-            const roles = ['system', 'user', 'assistant'];
             for (const role of roles) {
                 const rolePrompts = orderPrompts
                     .filter(prompt => prompt.role === role)
@@ -852,7 +915,7 @@ async function populationInjectionPrompts(prompts, messages) {
                     .join(separator);
 
                 // Get extension prompt
-                const extensionPrompt = order === extensionPromptsOrder
+                const extensionPrompt = order === extensionPromptsOrder && hasExtensionAtDepth
                     ? await getExtensionPrompt(extension_prompt_types.IN_CHAT, i, separator, roleTypes[role], wrap)
                     : '';
                 const jointPrompt = [rolePrompts, extensionPrompt].filter(x => x).map(x => x.trim()).join(separator);
@@ -946,17 +1009,76 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
 
     // Insert chat messages as long as there is budget available
     const chatPool = [...messages].reverse();
+    const useCompletionNames = promptManager.serviceSettings.names_behavior === character_names_behavior.COMPLETION;
+    const preparedPool: Array<{ prepared: Prompt; messageName: string | null } | undefined> = [];
+
+    const preTokenizeSlice = async (startIndex: number): Promise<number> => {
+        const remainingBudget = Math.max(0, chatCompletion.tokenBudget);
+        // Conservative lower bound (<= 1 token per 10 chars) covers every message that can fit
+        // in a single batch without over-tokenizing unreachable history in very long chats.
+        const minTokenCeiling = Math.max(remainingBudget * 1.5, 1024);
+        let estimatedMinTokens = 0;
+        let endIndex = startIndex;
+        const batchPayloads: any[] = [];
+
+        while (endIndex < chatPool.length) {
+            const chatPrompt = chatPool[endIndex];
+            // We do not want to mutate the prompt
+            const prompt = new Prompt(chatPrompt);
+            prompt.identifier = `chatHistory-${messages.length - endIndex}`;
+            const prepared = promptManager.preparePrompt(prompt);
+            const messageName = useCompletionNames && prompt.name
+                ? (promptManager.isValidName(prompt.name) ? prompt.name : promptManager.sanitizeName(prompt.name))
+                : null;
+
+            preparedPool[endIndex] = { prepared, messageName };
+
+            const isToolInvocation = canUseTools && Array.isArray(chatPrompt.invocations);
+            if (!isToolInvocation) {
+                const role = prepared.role || 'system';
+                const content = prepared.content;
+                if (messageName) {
+                    batchPayloads.push({ role, content, name: messageName });
+                } else if (typeof content === 'string' && content.length > 0) {
+                    batchPayloads.push({ role, content });
+                }
+
+                if (typeof content === 'string' && content.length > 0) {
+                    estimatedMinTokens += Math.max(1, Math.floor(content.length / 10));
+                }
+            }
+
+            endIndex++;
+            if (endIndex - startIndex >= 32 && estimatedMinTokens > minTokenCeiling) {
+                break;
+            }
+        }
+
+        if (batchPayloads.length > 0) {
+            await countTokensOpenAIBatchAsync(batchPayloads, false);
+        }
+
+        return endIndex;
+    };
+
+    let preTokenizedUpTo = chatPool.length > 0 ? await preTokenizeSlice(0) : 0;
+
     for (let index = 0; index < chatPool.length; index++) {
+        if (index >= preTokenizedUpTo) {
+            preTokenizedUpTo = await preTokenizeSlice(index);
+        }
+
         const chatPrompt = chatPool[index];
+        const { prepared, messageName } = preparedPool[index]!;
 
-        // We do not want to mutate the prompt
-        const prompt = new Prompt(chatPrompt);
-        prompt.identifier = `chatHistory-${messages.length - index}`;
-        const chatMessage = await Message.fromPromptAsync(promptManager.preparePrompt(prompt));
-
-        if (promptManager.serviceSettings.names_behavior === character_names_behavior.COMPLETION && prompt.name) {
-            const messageName = promptManager.isValidName(prompt.name) ? prompt.name : promptManager.sanitizeName(prompt.name);
+        let chatMessage: Message;
+        if (canUseTools && Array.isArray(chatPrompt.invocations)) {
+            chatMessage = new Message(prepared.role, prepared.content, prepared.identifier);
+        } else if (messageName) {
+            chatMessage = new Message(prepared.role, prepared.content, prepared.identifier);
             await chatMessage.setName(messageName);
+        } else {
+            chatMessage = await Message.fromPromptAsync(prepared);
         }
 
         /**
@@ -1782,7 +1904,7 @@ export function getChatCompletionModel(settings = null) {
 }
 
 function getOpenRouterModelTemplate(option) {
-    const model = model_list.find(x => x.id === option?.element?.value);
+    const model = getModelById(option?.element?.value);
 
     if (!option.id || !model) {
         return option.text;
@@ -1806,7 +1928,7 @@ function calculateOpenRouterCost() {
     }
 
     let cost = 'Unknown';
-    const model = model_list.find(x => x.id === oai_settings.openrouter_model);
+    const model = getModelById(oai_settings.openrouter_model);
 
     if (model?.pricing) {
         const completionCost = Number(model.pricing.completion);
@@ -1828,7 +1950,7 @@ function calculateOpenRouterCost() {
 }
 
 function getElectronHubModelTemplate(option) {
-    const model = model_list.find(x => x.id === option?.element?.value);
+    const model = getModelById(option?.element?.value);
 
     if (!option.id || !model) {
         return option.text;
@@ -1864,7 +1986,7 @@ function calculateElectronHubCost() {
     }
 
     let cost = 'Unknown';
-    const model = model_list.find(x => x.id === oai_settings.electronhub_model);
+    const model = getModelById(oai_settings.electronhub_model);
 
     if (model?.pricing) {
         const outputCost = Number(model.pricing.output / 1000000);
@@ -1881,7 +2003,7 @@ function calculateElectronHubCost() {
 }
 
 function getChutesModelTemplate(option) {
-    const model = model_list.find(x => x.id === option?.element?.value);
+    const model = getModelById(option?.element?.value);
 
     if (!option.id || !model) {
         return option.text;
@@ -1925,7 +2047,7 @@ function calculateChutesCost() {
     }
 
     let cost = 'Unknown';
-    const model = model_list.find(x => x.id === oai_settings.chutes_model);
+    const model = getModelById(oai_settings.chutes_model);
 
     if (model?.pricing) {
         const outputPrice = model.pricing?.output;
@@ -1947,7 +2069,7 @@ function calculateChutesCost() {
 }
 
 function getNanoGptModelTemplate(option) {
-    const model = model_list.find(x => x.id === option?.element?.value);
+    const model = getModelById(option?.element?.value);
 
     if (!option.id || !model) {
         return option.text;
@@ -2007,7 +2129,7 @@ function getNanoGptModelTemplate(option) {
 }
 
 function getAimlapiModelTemplate(option) {
-    const model = model_list.find(x => x.id === option?.element?.value);
+    const model = getModelById(option?.element?.value);
 
     if (!option.id || !model) {
         return option.text;
@@ -2022,58 +2144,85 @@ function getAimlapiModelTemplate(option) {
     `));
 }
 
+function createModelOptionsFragment(
+    models: any[],
+    getLabel: (model: any) => string,
+    options: {
+        groupSource?: string;
+        prependOption?: { value: string; text: string };
+        isSelected?: (model: any) => boolean;
+    } = {},
+): DocumentFragment {
+    const fragment = document.createDocumentFragment();
+
+    if (options.prependOption) {
+        fragment.appendChild(new Option(options.prependOption.text, options.prependOption.value));
+    }
+
+    if (options.groupSource && oai_settings.group_models) {
+        groupModelsByVendor(models, options.groupSource).forEach((vendorModels, vendor) => {
+            const optgroup = document.createElement('optgroup');
+            optgroup.label = vendor;
+            for (const model of vendorModels) {
+                const selected = options.isSelected ? options.isSelected(model) : false;
+                optgroup.appendChild(new Option(String(getLabel(model) ?? ''), String(model.id ?? ''), selected, selected));
+            }
+            fragment.appendChild(optgroup);
+        });
+    } else {
+        for (const model of models) {
+            const selected = options.isSelected ? options.isSelected(model) : false;
+            fragment.appendChild(new Option(String(getLabel(model) ?? ''), String(model.id ?? ''), selected, selected));
+        }
+    }
+
+    return fragment;
+}
+
+function replaceSelectOptions(selector: string, fragment: DocumentFragment) {
+    const element = document.querySelector(selector);
+    if (element) {
+        element.replaceChildren(fragment);
+    }
+}
+
 function saveModelList(data) {
     model_list = data.map((model) => ({ ...model }));
     model_list.sort((a, b) => a?.id && b?.id && a.id.localeCompare(b.id));
+    syncModelListIndex();
 
     if (oai_settings.chat_completion_source == chat_completion_sources.OPENROUTER) {
         model_list = sortModelsBy(model_list, oai_settings.sort_models, chat_completion_sources.OPENROUTER);
-        $('#model_openrouter_select').empty();
-        $('#model_openrouter_select').append($('<option>', { value: openrouter_website_model, text: t`Use OpenRouter website setting` }));
-
-        if (oai_settings.group_models) {
-            groupModelsByVendor(model_list, chat_completion_sources.OPENROUTER).forEach((models, vendor) => {
-                const optgroup = $('<optgroup>').attr('label', vendor);
-                models.forEach((model) => {
-                    optgroup.append($('<option>', { value: model.id, text: model.name }));
-                });
-                $('#model_openrouter_select').append(optgroup);
-            });
-        } else {
-            model_list.forEach((model) => {
-                $('#model_openrouter_select').append($('<option>', { value: model.id, text: model.name }));
-            });
-        }
+        replaceSelectOptions(
+            '#model_openrouter_select',
+            createModelOptionsFragment(model_list, (model) => model.name, {
+                groupSource: chat_completion_sources.OPENROUTER,
+                prependOption: { value: openrouter_website_model, text: t`Use OpenRouter website setting` },
+            }),
+        );
 
         $('#model_openrouter_select').val(oai_settings.openrouter_model).trigger('change');
     }
 
     if (oai_settings.chat_completion_source == chat_completion_sources.OPENAI) {
-        $('#openai_external_category').empty();
-        model_list.forEach((model) => {
-            $('#openai_external_category').append(
-                $('<option>', {
-                    value: model.id,
-                    text: model.id,
-                }));
-        });
+        replaceSelectOptions(
+            '#openai_external_category',
+            createModelOptionsFragment(model_list, (model) => model.id),
+        );
         // If the selected model is not in the list, revert to default
         if (oai_settings.show_external_models) {
-            const model = model_list.findIndex((model) => model.id == oai_settings.openai_model) !== -1 ? oai_settings.openai_model : default_settings.openai_model;
+            const model = modelListById.has(oai_settings.openai_model) ? oai_settings.openai_model : default_settings.openai_model;
             $('#model_openai_select').val(model).trigger('change');
         }
     }
 
     if (oai_settings.chat_completion_source == chat_completion_sources.CUSTOM) {
-        $('.model_custom_select').empty();
-        $('.model_custom_select').append('<option value="">None</option>');
-        model_list.forEach((model) => {
-            $('.model_custom_select').append(
-                $('<option>', {
-                    value: model.id,
-                    text: model.id,
-                    selected: model.id == oai_settings.custom_model,
-                }));
+        const customFragment = createModelOptionsFragment(model_list, (model) => model.id, {
+            prependOption: { value: '', text: 'None' },
+            isSelected: (model) => model.id == oai_settings.custom_model,
+        });
+        document.querySelectorAll('.model_custom_select').forEach((el) => {
+            el.replaceChildren(customFragment.cloneNode(true));
         });
 
         if (!oai_settings.custom_model && model_list.length > 0) {
@@ -2084,21 +2233,13 @@ function saveModelList(data) {
     if (oai_settings.chat_completion_source == chat_completion_sources.AIMLAPI) {
         model_list = model_list.filter(m => m.type === 'chat-completion');
         model_list = sortModelsBy(model_list, oai_settings.sort_models, chat_completion_sources.AIMLAPI);
-        $('#model_aimlapi_select').empty();
-
-        if (oai_settings.group_models) {
-            groupModelsByVendor(model_list, chat_completion_sources.AIMLAPI).forEach((models, vendor) => {
-                const optgroup = $('<optgroup>').attr('label', vendor);
-                models.forEach((model) => {
-                    optgroup.append($('<option>', { value: model.id, text: model.info?.name || model.id }));
-                });
-                $('#model_aimlapi_select').append(optgroup);
-            });
-        } else {
-            model_list.forEach((model) => {
-                $('#model_aimlapi_select').append($('<option>', { value: model.id, text: model.info?.name || model.id }));
-            });
-        }
+        syncModelListIndex();
+        replaceSelectOptions(
+            '#model_aimlapi_select',
+            createModelOptionsFragment(model_list, (model) => model.info?.name || model.id, {
+                groupSource: chat_completion_sources.AIMLAPI,
+            }),
+        );
 
         if (!oai_settings.aimlapi_model && model_list.length > 0) {
             oai_settings.aimlapi_model = model_list[0].id;
@@ -2108,15 +2249,15 @@ function saveModelList(data) {
     }
 
     if (oai_settings.chat_completion_source == chat_completion_sources.MISTRALAI) {
-        $('#model_mistralai_select').empty();
+        const chatModels = model_list.filter(model => model?.capabilities?.completion_chat);
+        replaceSelectOptions(
+            '#model_mistralai_select',
+            createModelOptionsFragment(chatModels, (model) => model.id),
+        );
 
-        for (const model of model_list.filter(model => model?.capabilities?.completion_chat)) {
-            $('#model_mistralai_select').append(new Option(model.id, model.id));
-        }
-
-        const selectedModel = model_list.find(model => model.id === oai_settings.mistralai_model);
+        const selectedModel = modelListById.get(oai_settings.mistralai_model);
         if (!selectedModel) {
-            oai_settings.mistralai_model = model_list.find(model => model?.capabilities?.completion_chat)?.id;
+            oai_settings.mistralai_model = chatModels[0]?.id;
         }
 
         $('#model_mistralai_select').val(oai_settings.mistralai_model).trigger('change');
@@ -2125,23 +2266,15 @@ function saveModelList(data) {
     if (oai_settings.chat_completion_source == chat_completion_sources.ELECTRONHUB) {
         model_list = model_list.filter(model => model?.endpoints?.includes('/v1/chat/completions'));
         model_list = sortModelsBy(model_list, oai_settings.sort_models, chat_completion_sources.ELECTRONHUB);
-        $('#model_electronhub_select').empty();
+        syncModelListIndex();
+        replaceSelectOptions(
+            '#model_electronhub_select',
+            createModelOptionsFragment(model_list, (model) => model.name, {
+                groupSource: chat_completion_sources.ELECTRONHUB,
+            }),
+        );
 
-        if (oai_settings.group_models) {
-            groupModelsByVendor(model_list, chat_completion_sources.ELECTRONHUB).forEach((models, vendor) => {
-                const optgroup = $('<optgroup>').attr('label', vendor);
-                models.forEach((model) => {
-                    optgroup.append($('<option>', { value: model.id, text: model.name }));
-                });
-                $('#model_electronhub_select').append(optgroup);
-            });
-        } else {
-            model_list.forEach((model) => {
-                $('#model_electronhub_select').append($('<option>', { value: model.id, text: model.name }));
-            });
-        }
-
-        const selectedModel = model_list.find(model => model.id === oai_settings.electronhub_model);
+        const selectedModel = modelListById.get(oai_settings.electronhub_model);
         if (model_list.length > 0 && (!selectedModel || !oai_settings.electronhub_model)) {
             oai_settings.electronhub_model = model_list[0].id;
         }
@@ -2152,23 +2285,15 @@ function saveModelList(data) {
     if (oai_settings.chat_completion_source == chat_completion_sources.CHUTES) {
         model_list = model_list.filter(model => typeof model.id === 'string' && !model.id.toLowerCase().includes('affine'));
         model_list = sortModelsBy(model_list, oai_settings.sort_models, chat_completion_sources.CHUTES);
-        $('#model_chutes_select').empty();
+        syncModelListIndex();
+        replaceSelectOptions(
+            '#model_chutes_select',
+            createModelOptionsFragment(model_list, (model) => model.id, {
+                groupSource: chat_completion_sources.CHUTES,
+            }),
+        );
 
-        if (oai_settings.group_models) {
-            groupModelsByVendor(model_list, chat_completion_sources.CHUTES).forEach((models, vendor) => {
-                const optgroup = $('<optgroup>').attr('label', vendor);
-                models.forEach((model) => {
-                    optgroup.append($('<option>', { value: model.id, text: model.id }));
-                });
-                $('#model_chutes_select').append(optgroup);
-            });
-        } else {
-            model_list.forEach((model) => {
-                $('#model_chutes_select').append($('<option>', { value: model.id, text: model.id }));
-            });
-        }
-
-        const selectedModel = model_list.find(model => model.id === oai_settings.chutes_model);
+        const selectedModel = modelListById.get(oai_settings.chutes_model);
         if (model_list.length > 0 && (!selectedModel || !oai_settings.chutes_model)) {
             oai_settings.chutes_model = model_list[0].id;
         }
@@ -2178,23 +2303,14 @@ function saveModelList(data) {
 
     if (oai_settings.chat_completion_source == chat_completion_sources.NANOGPT) {
         model_list = sortModelsBy(model_list, oai_settings.sort_models, chat_completion_sources.NANOGPT);
-        $('#model_nanogpt_select').empty();
+        replaceSelectOptions(
+            '#model_nanogpt_select',
+            createModelOptionsFragment(model_list, (model) => model.name || model.id, {
+                groupSource: chat_completion_sources.NANOGPT,
+            }),
+        );
 
-        if (oai_settings.group_models) {
-            groupModelsByVendor(model_list, chat_completion_sources.NANOGPT).forEach((models, vendor) => {
-                const optgroup = $('<optgroup>').attr('label', vendor);
-                models.forEach((model) => {
-                    optgroup.append($('<option>', { value: model.id, text: model.name || model.id }));
-                });
-                $('#model_nanogpt_select').append(optgroup);
-            });
-        } else {
-            model_list.forEach((model) => {
-                $('#model_nanogpt_select').append($('<option>', { value: model.id, text: model.name || model.id }));
-            });
-        }
-
-        const selectedModel = model_list.find(model => model.id === oai_settings.nanogpt_model);
+        const selectedModel = modelListById.get(oai_settings.nanogpt_model);
         if (model_list.length > 0 && (!selectedModel || !oai_settings.nanogpt_model)) {
             oai_settings.nanogpt_model = model_list[0].id;
         }
@@ -2203,12 +2319,12 @@ function saveModelList(data) {
     }
 
     if (oai_settings.chat_completion_source == chat_completion_sources.DEEPSEEK) {
-        $('#model_deepseek_select').empty();
-        model_list.forEach((model) => {
-            $('#model_deepseek_select').append($('<option>', { value: model.id, text: model.id }));
-        });
+        replaceSelectOptions(
+            '#model_deepseek_select',
+            createModelOptionsFragment(model_list, (model) => model.id),
+        );
 
-        const selectedModel = model_list.find(model => model.id === oai_settings.deepseek_model);
+        const selectedModel = modelListById.get(oai_settings.deepseek_model);
         if (model_list.length > 0 && (!selectedModel || !oai_settings.deepseek_model)) {
             oai_settings.deepseek_model = model_list[0].id;
         }
@@ -2217,12 +2333,12 @@ function saveModelList(data) {
     }
 
     if (oai_settings.chat_completion_source === chat_completion_sources.POLLINATIONS) {
-        $('#model_pollinations_select').empty();
-        model_list.forEach((model) => {
-            $('#model_pollinations_select').append($('<option>', { value: model.id, text: model.id }));
-        });
+        replaceSelectOptions(
+            '#model_pollinations_select',
+            createModelOptionsFragment(model_list, (model) => model.id),
+        );
 
-        const selectedModel = model_list.find(model => model.id === oai_settings.pollinations_model);
+        const selectedModel = modelListById.get(oai_settings.pollinations_model);
         if (model_list.length > 0 && (!selectedModel || !oai_settings.pollinations_model)) {
             oai_settings.pollinations_model = model_list[0].id;
         }
@@ -2232,34 +2348,33 @@ function saveModelList(data) {
 
     if (oai_settings.chat_completion_source === chat_completion_sources.MAKERSUITE) {
         // Clear only the "Other" optgroup for dynamic models
-        $('#google_other_models').empty();
+        const otherModelsGroup = document.getElementById('google_other_models');
+        if (otherModelsGroup) {
+            otherModelsGroup.replaceChildren();
+        }
 
         // Get static model options that are already in the HTML
-        const staticModels = [];
+        const staticModels = new Set<string>();
         $('#model_google_select option').each(function () {
-            staticModels.push($(this).val());
+            staticModels.add(String($(this).val() ?? ''));
         });
 
-        // Add dynamic models to the "Other" group
-        model_list.forEach((model) => {
-            // Only add if not already in static list
-            if (!staticModels.includes(model.id)) {
-                $('#google_other_models').append(
-                    $('<option>', {
-                        value: model.id,
-                        text: model.id,
-                    }));
-            }
-        });
+        // Add dynamic models to the "Other" group in a single batched fragment
+        const dynamicModels = model_list.filter((model) => !staticModels.has(model.id));
+        if (otherModelsGroup) {
+            otherModelsGroup.appendChild(createModelOptionsFragment(dynamicModels, (model) => model.id));
+        }
 
-        // Merge static models into model_list
+        // Merge static models into model_list and index
         staticModels.forEach(modelId => {
-            if (!model_list.some(model => model.id === modelId)) {
-                model_list.push({ id: modelId });
+            if (!modelListById.has(modelId)) {
+                const staticModel = { id: modelId };
+                model_list.push(staticModel);
+                modelListById.set(modelId, staticModel);
             }
         });
 
-        const selectedModel = model_list.find(model => model.id === oai_settings.google_model);
+        const selectedModel = modelListById.get(oai_settings.google_model);
         if (model_list.length > 0 && (!selectedModel || !oai_settings.google_model)) {
             oai_settings.google_model = model_list[0].id;
         }
@@ -2268,16 +2383,12 @@ function saveModelList(data) {
     }
 
     if (oai_settings.chat_completion_source === chat_completion_sources.GROQ) {
-        $('#model_groq_select').empty();
-        model_list.forEach((model) => {
-            $('#model_groq_select').append(
-                $('<option>', {
-                    value: model.id,
-                    text: model.id,
-                }));
-        });
+        replaceSelectOptions(
+            '#model_groq_select',
+            createModelOptionsFragment(model_list, (model) => model.id),
+        );
 
-        const selectedModel = model_list.find(model => model.id === oai_settings.groq_model);
+        const selectedModel = modelListById.get(oai_settings.groq_model);
         if (model_list.length > 0 && (!selectedModel || !oai_settings.groq_model)) {
             oai_settings.groq_model = model_list[0].id;
         }
@@ -2286,16 +2397,12 @@ function saveModelList(data) {
     }
 
     if (oai_settings.chat_completion_source === chat_completion_sources.SILICONFLOW) {
-        $('#model_siliconflow_select').empty();
-        model_list.forEach((model) => {
-            $('#model_siliconflow_select').append(
-                $('<option>', {
-                    value: model.id,
-                    text: model.id,
-                }));
-        });
+        replaceSelectOptions(
+            '#model_siliconflow_select',
+            createModelOptionsFragment(model_list, (model) => model.id),
+        );
 
-        const selectedModel = model_list.find(model => model.id === oai_settings.siliconflow_model);
+        const selectedModel = modelListById.get(oai_settings.siliconflow_model);
         if (model_list.length > 0 && (!selectedModel || !oai_settings.siliconflow_model)) {
             oai_settings.siliconflow_model = model_list[0].id;
         }
@@ -2304,17 +2411,13 @@ function saveModelList(data) {
     }
 
     if (oai_settings.chat_completion_source === chat_completion_sources.FIREWORKS) {
-        $('#model_fireworks_select').empty();
         model_list.sort((a, b) => (a?.name || a?.id || '').localeCompare(b?.name || b?.id || ''));
-        model_list.forEach((model) => {
-            $('#model_fireworks_select').append(
-                $('<option>', {
-                    value: model.id,
-                    text: model.name || model.id,
-                }));
-        });
+        replaceSelectOptions(
+            '#model_fireworks_select',
+            createModelOptionsFragment(model_list, (model) => model.name || model.id),
+        );
 
-        const selectedModel = model_list.find(model => model.id === oai_settings.fireworks_model);
+        const selectedModel = modelListById.get(oai_settings.fireworks_model);
         if (model_list.length > 0 && (!selectedModel || !oai_settings.fireworks_model)) {
             oai_settings.fireworks_model = model_list[0].id;
         }
@@ -2323,16 +2426,12 @@ function saveModelList(data) {
     }
 
     if (oai_settings.chat_completion_source === chat_completion_sources.WORKERS_AI) {
-        $('#model_workers_ai_select').empty();
-        model_list.forEach((model) => {
-            $('#model_workers_ai_select').append(
-                $('<option>', {
-                    value: model.id,
-                    text: model.id,
-                }));
-        });
+        replaceSelectOptions(
+            '#model_workers_ai_select',
+            createModelOptionsFragment(model_list, (model) => model.id),
+        );
 
-        const selectedModel = model_list.find(model => model.id === oai_settings.workers_ai_model);
+        const selectedModel = modelListById.get(oai_settings.workers_ai_model);
         if (model_list.length > 0 && (!selectedModel || !oai_settings.workers_ai_model)) {
             oai_settings.workers_ai_model = model_list[0].id;
         }
@@ -2341,20 +2440,16 @@ function saveModelList(data) {
     }
 
     if (oai_settings.chat_completion_source === chat_completion_sources.COMETAPI) {
-        $('#model_cometapi_select').empty();
-
-        model_list.forEach((model) => {
+        const visibleModels = model_list.filter((model) => {
             const modelId = model.id.toLowerCase();
-            const isIgnoredModel = COMETAPI_IGNORE_PATTERNS.some(pattern => modelId.includes(pattern));
-
-            if (isIgnoredModel) {
-                return;
-            }
-
-            $('#model_cometapi_select').append(new Option(model.id, model.id));
+            return !COMETAPI_IGNORE_PATTERNS.some(pattern => modelId.includes(pattern));
         });
+        replaceSelectOptions(
+            '#model_cometapi_select',
+            createModelOptionsFragment(visibleModels, (model) => model.id),
+        );
 
-        const selectedModel = model_list.find(model => model.id === oai_settings.cometapi_model);
+        const selectedModel = modelListById.get(oai_settings.cometapi_model);
         if (model_list.length > 0 && (!selectedModel || !oai_settings.cometapi_model)) {
             oai_settings.cometapi_model = model_list[0].id;
             saveSettingsDebounced();
@@ -2374,16 +2469,12 @@ function saveModelList(data) {
     }
 
     if (oai_settings.chat_completion_source == chat_completion_sources.XAI) {
-        $('#model_xai_select').empty();
-        model_list.forEach((model) => {
-            $('#model_xai_select').append(
-                $('<option>', {
-                    value: model.id,
-                    text: model.id,
-                }));
-        });
+        replaceSelectOptions(
+            '#model_xai_select',
+            createModelOptionsFragment(model_list, (model) => model.id),
+        );
 
-        const selectedModel = model_list.find(model => model.id === oai_settings.xai_model);
+        const selectedModel = modelListById.get(oai_settings.xai_model);
         if (model_list.length > 0 && (!selectedModel || !oai_settings.xai_model)) {
             oai_settings.xai_model = model_list[0].id;
         }
@@ -2392,12 +2483,12 @@ function saveModelList(data) {
     }
 
     if (oai_settings.chat_completion_source == chat_completion_sources.MOONSHOT) {
-        $('#model_moonshot_select').empty();
-        model_list.forEach((model) => {
-            $('#model_moonshot_select').append(new Option(model.id, model.id));
-        });
+        replaceSelectOptions(
+            '#model_moonshot_select',
+            createModelOptionsFragment(model_list, (model) => model.id),
+        );
 
-        const selectedModel = model_list.find(model => model.id === oai_settings.moonshot_model);
+        const selectedModel = modelListById.get(oai_settings.moonshot_model);
         if (model_list.length > 0 && (!selectedModel || !oai_settings.moonshot_model)) {
             oai_settings.moonshot_model = model_list[0].id;
         }
@@ -2651,7 +2742,7 @@ function getReasoningEffort(settings = null, model = null) {
     // Check if the resolved effort supported by the model
     if (settings.chat_completion_source === chat_completion_sources.ELECTRONHUB) {
         if (Array.isArray(model_list) && reasoningEffort) {
-            const currentModel = model_list.find(m => m.id === model);
+            const currentModel = getModelById(model);
             const supportedEfforts = currentModel?.metadata?.supported_reasoning_efforts;
             if (Array.isArray(supportedEfforts) && supportedEfforts.includes(reasoningEffort)) {
                 return reasoningEffort;
@@ -3920,39 +4011,54 @@ export class ChatCompletion {
 
     /**
      * Combines consecutive system messages into one if they have no name attached.
+     * Tracks token counts incrementally to avoid O(K^2) re-tokenization on growing strings.
      * @returns {Promise<void>}
      */
     async squashSystemMessages() {
         const excludeList = ['newMainChat', 'newChat', 'groupNudge'];
         this.messages.collection = this.messages.flatten();
 
-        let lastMessage = null;
-        let squashedMessages = [];
+        let lastMessage: Message | null = null;
+        let pendingParts: string[] | null = null;
+        const squashedMessages: Message[] = [];
 
-        for (let message of this.messages.collection) {
+        const flushPending = () => {
+            if (lastMessage && pendingParts && pendingParts.length > 1) {
+                lastMessage.content = pendingParts.join('\n');
+            }
+            pendingParts = null;
+        };
+
+        const shouldSquash = (message: Message) => {
+            return !excludeList.includes(message.identifier) && message.role === 'system' && !message.name;
+        };
+
+        for (const message of this.messages.collection) {
             // Force exclude empty messages
             if (message.role === 'system' && !message.content) {
                 continue;
             }
 
-            const shouldSquash = (message) => {
-                return !excludeList.includes(message.identifier) && message.role === 'system' && !message.name;
-            };
-
             if (shouldSquash(message)) {
                 if (lastMessage && shouldSquash(lastMessage)) {
-                    lastMessage.content += '\n' + message.content;
-                    lastMessage.tokens = await tokenHandler.countAsync({ role: lastMessage.role, content: lastMessage.content });
+                    if (!pendingParts) {
+                        pendingParts = [String(lastMessage.content)];
+                    }
+                    pendingParts.push(String(message.content));
+                    lastMessage.tokens += message.getTokens();
                 } else {
+                    flushPending();
                     squashedMessages.push(message);
                     lastMessage = message;
                 }
             } else {
+                flushPending();
                 squashedMessages.push(message);
                 lastMessage = message;
             }
         }
 
+        flushPending();
         this.messages.collection = squashedMessages;
     }
 
@@ -5136,7 +5242,7 @@ function getGeminiMaxContext(model, isUnlocked) {
     }
 
     if (Array.isArray(model_list) && model_list.length > 0) {
-        const contextLength = model_list.find((record) => record.id === model)?.inputTokenLimit;
+        const contextLength = getModelById(model)?.inputTokenLimit;
         if (Number.isFinite(contextLength) && contextLength > 0) {
             return contextLength;
         }
@@ -5171,7 +5277,7 @@ function getGeminiMaxContext(model, isUnlocked) {
  */
 function getGeminiMaxTemp(model) {
     if (Array.isArray(model_list) && model_list.length > 0) {
-        const temp = model_list.find((record) => record.id === model)?.maxTemperature;
+        const temp = getModelById(model)?.maxTemperature;
         if (Number.isFinite(temp) && temp > 0) {
             return temp;
         }
@@ -5196,7 +5302,7 @@ function getMistralMaxContext(model, isUnlocked) {
     }
 
     if (Array.isArray(model_list) && model_list.length > 0) {
-        const contextLength = model_list.find((record) => record.id === model)?.max_context_length;
+        const contextLength = getModelById(model)?.max_context_length;
         if (contextLength) {
             return contextLength;
         }
@@ -5218,7 +5324,7 @@ function getGroqMaxContext(model, isUnlocked) {
     }
 
     if (Array.isArray(model_list) && model_list.length > 0) {
-        const contextLength = model_list.find((record) => record.id === model)?.context_window;
+        const contextLength = getModelById(model)?.context_window;
         if (contextLength) {
             return contextLength;
         }
@@ -5358,7 +5464,7 @@ function getMoonshotMaxContext(model, isUnlocked) {
     }
 
     if (Array.isArray(model_list) && model_list.length > 0) {
-        const modelInfo = model_list.find((record) => record.id === model);
+        const modelInfo = getModelById(model);
         if (modelInfo?.context_length) {
             return modelInfo.context_length;
         }
@@ -5399,7 +5505,7 @@ function getFireworksMaxContext(model, isUnlocked) {
 
     // First check if model info is available from model_list
     if (Array.isArray(model_list) && model_list.length > 0) {
-        const modelInfo = model_list.find((record) => record.id === model);
+        const modelInfo = getModelById(model);
         if (modelInfo?.context_length) {
             return modelInfo.context_length;
         }
@@ -5423,7 +5529,7 @@ function getChutesMaxContext(model, isUnlocked) {
     }
 
     if (Array.isArray(model_list)) {
-        const modelInfo = model_list.find(m => m.id === model);
+        const modelInfo = getModelById(model);
         if (modelInfo?.context_length) {
             return modelInfo.context_length;
         }
@@ -5443,7 +5549,7 @@ function getElectronHubMaxContext(model, isUnlocked) {
     }
 
     if (Array.isArray(model_list)) {
-        const modelInfo = model_list.find(m => m.id === model);
+        const modelInfo = getModelById(model);
         if (modelInfo?.tokens) {
             return modelInfo.tokens;
         }
@@ -5463,7 +5569,7 @@ function getNanoGptMaxContext(model, isUnlocked) {
     }
 
     if (Array.isArray(model_list)) {
-        const modelInfo = model_list.find(m => m.id === model);
+        const modelInfo = getModelById(model);
         if (modelInfo?.context_length) {
             return modelInfo.context_length;
         }
@@ -5709,7 +5815,7 @@ async function onModelChange() {
         if (oai_settings.max_context_unlocked) {
             $('#openai_max_context').attr('max', unlocked_max);
         } else {
-            const model = model_list.find(m => m.id == oai_settings.openrouter_model);
+            const model = getModelById(oai_settings.openrouter_model);
             if (model?.context_length) {
                 $('#openai_max_context').attr('max', model.context_length);
             } else {
@@ -5894,7 +6000,7 @@ async function onModelChange() {
         if (oai_settings.max_context_unlocked) {
             $('#openai_max_context').attr('max', unlocked_max);
         } else {
-            const model = model_list.find(m => m.id === oai_settings.workers_ai_model);
+            const model = getModelById(oai_settings.workers_ai_model);
             const ctxProp = Array.isArray(model?.properties) && model.properties.find(p => p.property_id === 'context_window');
             const contextLength = ctxProp ? Number(ctxProp.value) : max_8k;
             $('#openai_max_context').attr('max', contextLength || max_8k);
@@ -5939,7 +6045,7 @@ async function onModelChange() {
         if (oai_settings.max_context_unlocked) {
             maxContext = unlocked_max;
         } else {
-            const model = model_list.find(m => m.id === oai_settings.aimlapi_model);
+            const model = getModelById(oai_settings.aimlapi_model);
             maxContext = (model?.info?.contextLength ?? model?.context_length) || max_32k;
             console.log('[AI/ML API] Model CTX:', model?.info?.contextLength);
         }
@@ -6321,30 +6427,30 @@ export function isImageInliningSupported() {
         case chat_completion_sources.CLAUDE:
             return visionSupportedModels.some(model => oai_settings.claude_model.includes(model));
         case chat_completion_sources.OPENROUTER:
-            return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.openrouter_model)?.architecture?.input_modalities?.includes('image'));
+            return (Array.isArray(model_list) && getModelById(oai_settings.openrouter_model)?.architecture?.input_modalities?.includes('image'));
         case chat_completion_sources.CUSTOM:
             return true;
         case chat_completion_sources.MISTRALAI:
-            return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.mistralai_model)?.capabilities?.vision);
+            return (Array.isArray(model_list) && getModelById(oai_settings.mistralai_model)?.capabilities?.vision);
         case chat_completion_sources.COHERE:
             return visionSupportedModels.some(model => oai_settings.cohere_model.includes(model));
         case chat_completion_sources.XAI:
             // TODO: xAI's /models endpoint doesn't return modality info
             return visionSupportedModels.some(model => oai_settings.xai_model.includes(model));
         case chat_completion_sources.AIMLAPI:
-            return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.aimlapi_model)?.features?.includes('openai/chat-completion.vision'));
+            return (Array.isArray(model_list) && getModelById(oai_settings.aimlapi_model)?.features?.includes('openai/chat-completion.vision'));
         case chat_completion_sources.CHUTES:
-            return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.chutes_model)?.input_modalities?.includes('image'));
+            return (Array.isArray(model_list) && getModelById(oai_settings.chutes_model)?.input_modalities?.includes('image'));
         case chat_completion_sources.ELECTRONHUB:
-            return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.electronhub_model)?.metadata?.vision);
+            return (Array.isArray(model_list) && getModelById(oai_settings.electronhub_model)?.metadata?.vision);
         case chat_completion_sources.POLLINATIONS:
-            return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.pollinations_model)?.input_modalities?.includes('image'));
+            return (Array.isArray(model_list) && getModelById(oai_settings.pollinations_model)?.input_modalities?.includes('image'));
         case chat_completion_sources.COMETAPI:
             return true;
         case chat_completion_sources.MOONSHOT:
-            return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.moonshot_model)?.supports_image_in);
+            return (Array.isArray(model_list) && getModelById(oai_settings.moonshot_model)?.supports_image_in);
         case chat_completion_sources.NANOGPT:
-            return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.nanogpt_model)?.capabilities?.vision);
+            return (Array.isArray(model_list) && getModelById(oai_settings.nanogpt_model)?.capabilities?.vision);
         case chat_completion_sources.ZAI:
             return visionSupportedModels.some(model => oai_settings.zai_model.includes(model));
         case chat_completion_sources.SILICONFLOW:
@@ -6352,11 +6458,11 @@ export function isImageInliningSupported() {
         case chat_completion_sources.DEEPSEEK:
             return visionSupportedModels.some(model => oai_settings.deepseek_model.includes(model));
         case chat_completion_sources.WORKERS_AI: {
-            const waiModel = Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.workers_ai_model);
+            const waiModel = Array.isArray(model_list) && getModelById(oai_settings.workers_ai_model);
             return Boolean(waiModel && Array.isArray(waiModel.properties) && waiModel.properties.some(p => p.property_id === 'vision' && p.value === 'true'));
         }
         case chat_completion_sources.FIREWORKS:
-            return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.fireworks_model)?.supports_image_input);
+            return (Array.isArray(model_list) && getModelById(oai_settings.fireworks_model)?.supports_image_input);
         default:
             return false;
     }
@@ -6394,7 +6500,7 @@ export function isVideoInliningSupported() {
         case chat_completion_sources.VERTEXAI:
             return videoSupportedModels.some(model => oai_settings.vertexai_model.includes(model));
         case chat_completion_sources.OPENROUTER:
-            return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.openrouter_model)?.architecture?.input_modalities?.includes('video'));
+            return (Array.isArray(model_list) && getModelById(oai_settings.openrouter_model)?.architecture?.input_modalities?.includes('video'));
         case chat_completion_sources.ZAI:
             return videoSupportedModels.some(model => oai_settings.zai_model.includes(model));
         default:
@@ -6436,7 +6542,7 @@ export function isAudioInliningSupported() {
         case chat_completion_sources.VERTEXAI:
             return audioSupportedModels.some(model => oai_settings.vertexai_model.includes(model));
         case chat_completion_sources.OPENROUTER:
-            return (Array.isArray(model_list) && model_list.find(m => m.id === oai_settings.openrouter_model)?.architecture?.input_modalities?.includes('audio'));
+            return (Array.isArray(model_list) && getModelById(oai_settings.openrouter_model)?.architecture?.input_modalities?.includes('audio'));
         case chat_completion_sources.CUSTOM:
             return true;
         default:
@@ -6970,6 +7076,7 @@ export function initOpenAI() {
     $('#chat_completion_source').on('change', function () {
         cancelStatusCheck('Chat Completion source changed');
         model_list = [];
+        syncModelListIndex();
         oai_settings.chat_completion_source = String($(this).find(':selected').val());
         toggleChatCompletionForms();
         saveSettingsDebounced();

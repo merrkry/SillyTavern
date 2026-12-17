@@ -65,7 +65,6 @@ import { SlashCommandNamedArgument, ARGUMENT_TYPE, SlashCommandArgument } from '
 import { commonEnumMatchProviders, commonEnumProviders, enumIcons } from './slash-commands/SlashCommandCommonEnumsProvider.js';
 import { SlashCommandEnumValue, enumTypes } from './slash-commands/SlashCommandEnumValue.js';
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
-import { isFirefox } from './browser-fixes.js';
 import { slashCommandReturnHelper } from './slash-commands/SlashCommandReturnHelper.js';
 
 /**
@@ -166,6 +165,20 @@ export async function setUserAvatar(imgfile, { toastPersonaNameChange = true, na
     await eventSource.emit(event_types.PERSONA_CHANGED, user_avatar);
 }
 
+/** Per-avatar cache-busting version counters, incremented only when an avatar image is uploaded/overwritten. */
+const avatarCacheVersions = new Map<string, number>();
+
+function bumpAvatarCacheVersion(avatarId: string): void {
+    if (!avatarId) return;
+    avatarCacheVersions.set(avatarId, (avatarCacheVersions.get(avatarId) ?? 0) + 1);
+}
+
+function getPersonaThumbnailUrl(avatarId: string): string {
+    const baseUrl = getThumbnailUrl('persona', avatarId, false);
+    const version = avatarCacheVersions.get(avatarId);
+    return version ? `${baseUrl}&v=${version}` : baseUrl;
+}
+
 function reloadUserAvatar(force = false) {
     $('.mes').each(function () {
         const avatarImg = $(this).find('.avatar img');
@@ -174,7 +187,7 @@ function reloadUserAvatar(force = false) {
         }
 
         if ($(this).attr('is_user') == 'true' && $(this).attr('force_avatar') == 'false') {
-            avatarImg.attr('src', getThumbnailUrl('persona', user_avatar));
+            avatarImg.attr('src', getPersonaThumbnailUrl(user_avatar));
         }
     });
 }
@@ -240,7 +253,7 @@ function getUserAvatarBlock(avatarId) {
     template.attr('data-avatar-id', avatarId);
     template.find('.avatar').attr('data-avatar-id', avatarId).attr('title', avatarId);
     template.toggleClass('default_persona', avatarId === power_user.default_persona);
-    const avatarUrl = getThumbnailUrl('persona', avatarId, isFirefox());
+    const avatarUrl = getPersonaThumbnailUrl(avatarId);
     template.find('img').attr('src', avatarUrl);
 
     // Make sure description block has at least three rows. Otherwise height looks inconsistent. I don't have a better idea for this.
@@ -249,7 +262,6 @@ function getUserAvatarBlock(avatarId) {
         template.find('.ch_description').text(currentText + '\n\xa0\n\xa0');
     }
 
-    $('#user_avatar_block').append(template);
     return template;
 }
 
@@ -316,10 +328,14 @@ export async function getUserAvatars(doRender = true, openPageAt = '') {
             formatNavigator: PAGINATION_TEMPLATE,
             showNavigator: true,
             callback: function (data) {
-                $(listId).empty();
+                const fragment = document.createDocumentFragment();
                 for (const item of data) {
-                    $(listId).append(getUserAvatarBlock(item));
+                    const block = getUserAvatarBlock(item).get(0);
+                    if (block) {
+                        fragment.appendChild(block);
+                    }
                 }
+                $(listId).empty().append(fragment);
                 updatePersonaUIStates();
                 localizePagination($('#persona_pagination_container'));
             },
@@ -380,7 +396,11 @@ async function uploadUserAvatar(url, name) {
 
     // Get the actual path from the response
     const data = await response.json();
-    await getUserAvatars(true, data?.path || name);
+    const targetAvatar = String(data?.path || name || '');
+    if (name && targetAvatar) {
+        bumpAvatarCacheVersion(targetAvatar);
+    }
+    await getUserAvatars(true, targetAvatar);
 }
 
 async function changeUserAvatar(e) {
@@ -436,8 +456,9 @@ async function changeUserAvatar(e) {
 
         // If the user uploaded a new avatar, we want to make sure it's not cached
         if (overwriteName && dataPath) {
+            bumpAvatarCacheVersion(String(dataPath));
             await fetch(getUserAvatar(String(dataPath)), { cache: 'reload' });
-            await fetch(getThumbnailUrl('persona', String(dataPath)), { cache: 'reload' });
+            await fetch(getPersonaThumbnailUrl(String(dataPath)), { cache: 'reload' });
             reloadUserAvatar(true);
         }
 
@@ -2068,8 +2089,9 @@ async function uploadPersonaAvatar(avatarId, base64Data, { resizePrompt = false 
         }
 
         // Cache bust for the updated avatar
+        bumpAvatarCacheVersion(avatarId);
         await fetch(getUserAvatar(avatarId), { cache: 'reload' });
-        await fetch(getThumbnailUrl('persona', avatarId), { cache: 'reload' });
+        await fetch(getPersonaThumbnailUrl(avatarId), { cache: 'reload' });
         reloadUserAvatar(true);
         return true;
     } catch (error) {

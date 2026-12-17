@@ -540,6 +540,32 @@ export function encodeStyleTags(text) {
     });
 }
 
+const STYLE_DECODE_CACHE_MAX_SIZE = 500;
+const decodedStyleCache = new Map<string, string>();
+const PSEUDO_SELECTOR_REGEX = /:(has|not|where|is|matches|any)\(([^)]+)\)/g;
+
+function getCachedDecodedStyle(key: string): string | undefined {
+    const cached = decodedStyleCache.get(key);
+    if (cached !== undefined) {
+        // Refresh entry recency for LRU eviction.
+        decodedStyleCache.delete(key);
+        decodedStyleCache.set(key, cached);
+    }
+    return cached;
+}
+
+function setCachedDecodedStyle(key: string, value: string): void {
+    if (decodedStyleCache.has(key)) {
+        decodedStyleCache.delete(key);
+    } else if (decodedStyleCache.size >= STYLE_DECODE_CACHE_MAX_SIZE) {
+        const oldestKey = decodedStyleCache.keys().next().value;
+        if (oldestKey !== undefined) {
+            decodedStyleCache.delete(oldestKey);
+        }
+    }
+    decodedStyleCache.set(key, value);
+}
+
 /**
  * Sanitizes custom style tags in the message text to prevent DOM pollution.
  * @param {string} text Message text
@@ -549,6 +575,10 @@ export function encodeStyleTags(text) {
  * @copyright https://github.com/kwaroran/risuAI
  */
 export function decodeStyleTags(text, { prefix } = { prefix: '.mes_text ' }) {
+    if (!text || !text.includes('<custom-style>')) {
+        return text;
+    }
+
     const styleDecodeRegex = /<custom-style>(.+?)<\/custom-style>/gms;
     const mediaAllowed = isExternalMediaAllowed();
 
@@ -567,12 +597,8 @@ export function decodeStyleTags(text, { prefix } = { prefix: '.mes_text ' }) {
     }
 
     function sanitizeSelector(selector) {
-        // Handle pseudo-classes that can contain nested selectors
-        const pseudoClasses = ['has', 'not', 'where', 'is', 'matches', 'any'];
-        const pseudoRegex = new RegExp(`:(${pseudoClasses.join('|')})\\(([^)]+)\\)`, 'g');
-
         // First, sanitize any nested selectors within pseudo-classes
-        selector = selector.replace(pseudoRegex, (match, pseudoClass, content) => {
+        selector = selector.replace(PSEUDO_SELECTOR_REGEX, (_match, pseudoClass, content) => {
             // Recursively sanitize the content within the pseudo-class
             const sanitizedContent = sanitizeSimpleSelector(content);
             return `:${pseudoClass}(${sanitizedContent})`;
@@ -611,6 +637,12 @@ export function decodeStyleTags(text, { prefix } = { prefix: '.mes_text ' }) {
     }
 
     return text.replaceAll(styleDecodeRegex, (_, style) => {
+        const cacheKey = `${prefix}\0${mediaAllowed ? '1' : '0'}\0${style}`;
+        const cached = getCachedDecodedStyle(cacheKey);
+        if (cached !== undefined) {
+            return cached;
+        }
+
         try {
             let styleCleaned = decodeURIComponent(style).replaceAll(/<br\/>/g, '');
             const ast = css.parse(styleCleaned);
@@ -620,7 +652,9 @@ export function decodeStyleTags(text, { prefix } = { prefix: '.mes_text ' }) {
             }
             // The CSS is placed into HTML as text, so it must not be able to end the style element
             const styleText = css.stringify(ast).replace(/<\//g, '<\\/');
-            return `<style>${styleText}</style>`;
+            const rendered = `<style>${styleText}</style>`;
+            setCachedDecodedStyle(cacheKey, rendered);
+            return rendered;
         } catch (error) {
             return `CSS ERROR: ${error}`;
         }
@@ -1375,20 +1409,22 @@ async function openAttachmentManager() {
             [ATTACHMENT_SOURCE.CHAT]: '.chatAttachmentsList',
         };
 
-        const selected = template
-            .find(sources[source])
-            .find('.attachmentListItemCheckbox:checked')
-            .map((_, el) => $(el).closest('.attachmentListItem').attr('data-attachment-url'))
-            .get();
-
-        template.find(sources[source]).empty();
+        const listContainer = template.find(sources[source]);
+        const itemTemplate = template.find('.attachmentListItemTemplate .attachmentListItem');
+        const selected = new Set<string>(
+            listContainer
+                .find('.attachmentListItemCheckbox:checked')
+                .map((_, el) => $(el).closest('.attachmentListItem').attr('data-attachment-url'))
+                .get(),
+        );
 
         // Sort attachments by sortField and sortOrder, and apply filter
         const sortedAttachmentList = attachments.slice().filter(filterFn).sort(sortFn);
+        const fragment = document.createDocumentFragment();
 
         for (const attachment of sortedAttachmentList) {
             const isDisabled = isAttachmentDisabled(attachment);
-            const attachmentTemplate = template.find('.attachmentListItemTemplate .attachmentListItem').clone();
+            const attachmentTemplate = itemTemplate.clone();
             attachmentTemplate.toggleClass('disabled', isDisabled);
             attachmentTemplate.attr('data-attachment-url', attachment.url);
             attachmentTemplate.attr('data-attachment-source', source);
@@ -1403,12 +1439,18 @@ async function openAttachmentManager() {
             attachmentTemplate.find('.moveAttachmentButton').on('click', () => moveAttachment(attachment, source, renderAttachments));
             attachmentTemplate.find('.enableAttachmentButton').toggle(isDisabled).on('click', () => enableAttachment(attachment, renderAttachments));
             attachmentTemplate.find('.disableAttachmentButton').toggle(!isDisabled).on('click', () => disableAttachment(attachment, renderAttachments));
-            template.find(sources[source]).append(attachmentTemplate);
 
-            if (selected.includes(attachment.url)) {
+            if (selected.has(attachment.url)) {
                 attachmentTemplate.find('.attachmentListItemCheckbox').prop('checked', true);
             }
+
+            const element = attachmentTemplate.get(0);
+            if (element) {
+                fragment.appendChild(element);
+            }
         }
+
+        listContainer.empty().append(fragment);
     }
 
     /**
@@ -1569,19 +1611,25 @@ async function openAttachmentManager() {
 
             const includeDisabled = true;
             const attachments = getDataBankAttachments(includeDisabled);
-            selectedAttachments.forEach(async (checkbox) => {
+            const attachmentsByUrl = new Map<string, (typeof attachments)[number]>();
+            for (const attachment of attachments) {
+                if (!attachmentsByUrl.has(attachment.url)) {
+                    attachmentsByUrl.set(attachment.url, attachment);
+                }
+            }
+            await Promise.all(Array.from(selectedAttachments).map(async (checkbox) => {
                 const listItem = checkbox.closest('.attachmentListItem');
                 if (!(listItem instanceof HTMLElement)) {
                     return;
                 }
                 const url = listItem.dataset.attachmentUrl;
                 const source = listItem.dataset.attachmentSource;
-                const attachment = attachments.find(a => a.url === url);
+                const attachment = attachmentsByUrl.get(url);
                 if (!attachment) {
                     return;
                 }
                 await action.perform(attachment, source);
-            });
+            }));
 
             document.querySelectorAll('.attachmentListItemCheckbox, .attachmentsBulkEditCheckbox').forEach(checkbox => {
                 if (checkbox instanceof HTMLInputElement) {

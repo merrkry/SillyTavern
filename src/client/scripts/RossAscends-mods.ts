@@ -41,6 +41,7 @@ import { debounce_timeout, SWIPE_SOURCE } from './constants.js';
 import { Popup } from './popup.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { getCurrentUserHandle } from './user.js';
+import { event_types } from './events.js';
 
 var RPanelPin = document.getElementById('rm_button_panel_pin');
 var LPanelPin = document.getElementById('lm_button_panel_pin');
@@ -64,16 +65,12 @@ const countTokensDebounced = debounce(RA_CountCharTokens, debounce_timeout.relax
 const countTokensShortDebounced = debounce(RA_CountCharTokens, debounce_timeout.short);
 const checkStatusDebounced = debounce(RA_checkOnlineStatus, debounce_timeout.short);
 
-const observer = new MutationObserver(function (mutations) {
-    mutations.forEach(function (mutation) {
+const chatObserver = new MutationObserver(function (mutations) {
+    for (const mutation of mutations) {
         if (!(mutation.target instanceof HTMLElement)) {
-            return;
+            continue;
         }
-        if (mutation.target.classList.contains('online_status_text')) {
-            checkStatusDebounced();
-        } else if (mutation.target.parentNode === SelectedCharacterTab) {
-            countTokensShortDebounced();
-        } else if (mutation.target.classList.contains('mes_text')) {
+        if (mutation.target.classList.contains('mes_text')) {
             for (const element of mutation.target.getElementsByTagName('math')) {
                 element.childNodes.forEach(function (child) {
                     if (child.nodeType === Node.TEXT_NODE) {
@@ -82,10 +79,22 @@ const observer = new MutationObserver(function (mutations) {
                 });
             }
         }
-    });
+    }
 });
 
-observer.observe(document.documentElement, observerConfig);
+let isChatObserverAttached = false;
+function attachChatObserver() {
+    if (isChatObserverAttached) {
+        return;
+    }
+    const chatContainer = document.getElementById('chat');
+    if (chatContainer) {
+        chatObserver.observe(chatContainer, observerConfig);
+        isChatObserverAttached = true;
+    }
+}
+
+attachChatObserver();
 
 
 /**
@@ -196,6 +205,7 @@ export function getMessageTimeStamp(timestamp = Date.now()) {
 // triggers:
 $('#rm_button_create').on('click', function () {                 //when "+New Character" is clicked
     $(SelectedCharacterTab).children('h2').html('');        // empty nav's 3rd panel tab
+    countTokensShortDebounced();
 });
 //when any input is made to the create/edit character form textareas
 $('#rm_ch_create_block').on('input', function () { countTokensDebounced(); });
@@ -670,6 +680,13 @@ export const autoFitSendTextAreaDebounced = debounce(autoFitSendTextArea, deboun
 // ---------------------------------------------------
 
 export function initRossMods() {
+    attachChatObserver();
+
+    eventSource.on(event_types.ONLINE_STATUS_CHANGED, () => checkStatusDebounced());
+    eventSource.on(event_types.CHAT_CHANGED, () => countTokensShortDebounced());
+    eventSource.on(event_types.CHARACTER_EDITOR_OPENED, () => countTokensShortDebounced());
+    eventSource.on(event_types.CHARACTER_EDITED, () => countTokensShortDebounced());
+
     // initial status check
     checkStatusDebounced();
 

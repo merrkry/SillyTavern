@@ -1,8 +1,7 @@
 import { localforage } from '../lib.js';
-import { characters, main_api, nai_settings, this_chid } from '../script.js';
+import { getRequestHeaders, main_api, nai_settings } from '../script.js';
 import { power_user, registerDebugFunction } from './power-user.js';
-import { chat_completion_sources, model_list, oai_settings } from './openai.js';
-import { groups, selected_group } from './group-chats.js';
+import { chat_completion_sources, getModelById, oai_settings } from './openai.js';
 import { getStringHash } from './utils.js';
 export { BYTES_PER_TOKEN as CHARACTERS_PER_TOKEN_RATIO };
 
@@ -59,93 +58,151 @@ export const ENCODE_TOKENIZERS = [
  */
 export const TEXTGEN_TOKENIZERS: string[] = [];
 
-const TOKENIZER_URLS: Record<number, { encode?: string; decode?: string; count?: string }> = {
+const TOKENIZER_URLS: Record<number, { encode?: string; decode?: string; count?: string; batch?: string }> = {
     [tokenizers.GPT2]: {
         encode: '/api/tokenizers/gpt2/encode',
         decode: '/api/tokenizers/gpt2/decode',
         count: '/api/tokenizers/gpt2/encode',
+        batch: '/api/tokenizers/gpt2/count-batch',
     },
     [tokenizers.OPENAI]: {
         encode: '/api/tokenizers/openai/encode',
         decode: '/api/tokenizers/openai/decode',
         count: '/api/tokenizers/openai/encode',
+        batch: '/api/tokenizers/openai/count-batch',
     },
     [tokenizers.LLAMA]: {
         encode: '/api/tokenizers/llama/encode',
         decode: '/api/tokenizers/llama/decode',
         count: '/api/tokenizers/llama/encode',
+        batch: '/api/tokenizers/llama/count-batch',
     },
     [tokenizers.NERD]: {
         encode: '/api/tokenizers/nerdstash/encode',
         decode: '/api/tokenizers/nerdstash/decode',
         count: '/api/tokenizers/nerdstash/encode',
+        batch: '/api/tokenizers/nerdstash/count-batch',
     },
     [tokenizers.NERD2]: {
         encode: '/api/tokenizers/nerdstash_v2/encode',
         decode: '/api/tokenizers/nerdstash_v2/decode',
         count: '/api/tokenizers/nerdstash_v2/encode',
+        batch: '/api/tokenizers/nerdstash_v2/count-batch',
     },
     [tokenizers.MISTRAL]: {
         encode: '/api/tokenizers/mistral/encode',
         decode: '/api/tokenizers/mistral/decode',
         count: '/api/tokenizers/mistral/encode',
+        batch: '/api/tokenizers/mistral/count-batch',
     },
     [tokenizers.YI]: {
         encode: '/api/tokenizers/yi/encode',
         decode: '/api/tokenizers/yi/decode',
         count: '/api/tokenizers/yi/encode',
+        batch: '/api/tokenizers/yi/count-batch',
     },
     [tokenizers.CLAUDE]: {
         encode: '/api/tokenizers/claude/encode',
         decode: '/api/tokenizers/claude/decode',
         count: '/api/tokenizers/claude/encode',
+        batch: '/api/tokenizers/claude/count-batch',
     },
     [tokenizers.LLAMA3]: {
         encode: '/api/tokenizers/llama3/encode',
         decode: '/api/tokenizers/llama3/decode',
         count: '/api/tokenizers/llama3/encode',
+        batch: '/api/tokenizers/llama3/count-batch',
     },
     [tokenizers.GEMMA]: {
         encode: '/api/tokenizers/gemma/encode',
         decode: '/api/tokenizers/gemma/decode',
         count: '/api/tokenizers/gemma/encode',
+        batch: '/api/tokenizers/gemma/count-batch',
     },
     [tokenizers.JAMBA]: {
         encode: '/api/tokenizers/jamba/encode',
         decode: '/api/tokenizers/jamba/decode',
         count: '/api/tokenizers/jamba/encode',
+        batch: '/api/tokenizers/jamba/count-batch',
     },
     [tokenizers.QWEN2]: {
         encode: '/api/tokenizers/qwen2/encode',
         decode: '/api/tokenizers/qwen2/decode',
         count: '/api/tokenizers/qwen2/encode',
+        batch: '/api/tokenizers/qwen2/count-batch',
     },
     [tokenizers.COMMAND_R]: {
         encode: '/api/tokenizers/command-r/encode',
         decode: '/api/tokenizers/command-r/decode',
         count: '/api/tokenizers/command-r/encode',
+        batch: '/api/tokenizers/command-r/count-batch',
     },
     [tokenizers.COMMAND_A]: {
         encode: '/api/tokenizers/command-a/encode',
         decode: '/api/tokenizers/command-a/decode',
         count: '/api/tokenizers/command-a/encode',
+        batch: '/api/tokenizers/command-a/count-batch',
     },
     [tokenizers.NEMO]: {
         encode: '/api/tokenizers/nemo/encode',
         decode: '/api/tokenizers/nemo/decode',
         count: '/api/tokenizers/nemo/encode',
+        batch: '/api/tokenizers/nemo/count-batch',
     },
     [tokenizers.DEEPSEEK]: {
         encode: '/api/tokenizers/deepseek/encode',
         decode: '/api/tokenizers/deepseek/decode',
         count: '/api/tokenizers/deepseek/encode',
+        batch: '/api/tokenizers/deepseek/count-batch',
     },
 };
+
+const MAX_TOKEN_CACHE_ENTRIES = 5000;
+const TOKEN_CACHE_SAVE_INTERVAL_MS = 30_000;
 
 const textEncoder = new TextEncoder();
 const objectStore = localforage.createInstance({ name: 'SillyTavern_ChatCompletions' });
 
-let tokenCache = {};
+// Bounded LRU cache (Map iteration order is insertion order: oldest first, newest last)
+const tokenCache = new Map<string, number>();
+let tokenCacheDirty = false;
+let lastTokenCacheSaveTime = Date.now();
+let tokenCacheSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let tokenCacheSavePromise: Promise<void> | null = null;
+const inFlightWarmKeys = new Set<string>();
+
+function tokenCacheGet(key: string): number | undefined {
+    const value = tokenCache.get(key);
+    if (value !== undefined) {
+        tokenCache.delete(key);
+        tokenCache.set(key, value);
+    }
+    return value;
+}
+
+function tokenCacheSet(key: string, value: number, markDirty = true): void {
+    if (typeof value !== 'number' || Number.isNaN(value)) {
+        return;
+    }
+    const existing = tokenCache.get(key);
+    if (existing === value) {
+        tokenCache.delete(key);
+        tokenCache.set(key, value);
+        return;
+    }
+    if (tokenCache.has(key)) {
+        tokenCache.delete(key);
+    } else if (tokenCache.size >= MAX_TOKEN_CACHE_ENTRIES) {
+        const oldestKey = tokenCache.keys().next().value;
+        if (oldestKey !== undefined) {
+            tokenCache.delete(oldestKey);
+        }
+    }
+    tokenCache.set(key, value);
+    if (markDirty) {
+        tokenCacheDirty = true;
+    }
+}
 
 /**
  * Guesstimates the token count for a string.
@@ -160,26 +217,98 @@ export function guesstimate(str) {
 async function loadTokenCache() {
     try {
         console.debug('Chat Completions: loading token cache');
-        tokenCache = await objectStore.getItem('tokenCache') || {};
+        const stored = await objectStore.getItem('tokenCache');
+        tokenCache.clear();
+        if (Array.isArray(stored)) {
+            const start = Math.max(0, stored.length - MAX_TOKEN_CACHE_ENTRIES);
+            for (let i = start; i < stored.length; i++) {
+                const entry = stored[i];
+                if (Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[1] === 'number' && !Number.isNaN(entry[1])) {
+                    tokenCacheSet(entry[0], entry[1], false);
+                }
+            }
+        } else if (stored && typeof stored === 'object') {
+            // Migrate legacy flat or nested { [chatId]: { [cacheKey]: count } } cache formats
+            for (const [key, value] of Object.entries(stored as Record<string, unknown>)) {
+                if (typeof value === 'number' && !Number.isNaN(value)) {
+                    tokenCacheSet(key, value, false);
+                } else if (value && typeof value === 'object') {
+                    for (const [innerKey, innerValue] of Object.entries(value as Record<string, unknown>)) {
+                        if (typeof innerValue === 'number' && !Number.isNaN(innerValue)) {
+                            tokenCacheSet(innerKey, innerValue, false);
+                        }
+                    }
+                }
+            }
+        }
+        tokenCacheDirty = false;
+        lastTokenCacheSaveTime = Date.now();
     } catch (e) {
         console.log('Chat Completions: unable to load token cache, using default value', e);
-        tokenCache = {};
+        tokenCache.clear();
+        tokenCacheDirty = false;
+        lastTokenCacheSaveTime = Date.now();
     }
 }
 
+async function flushTokenCache(): Promise<void> {
+    if (!tokenCacheDirty) {
+        return;
+    }
+    if (tokenCacheSavePromise) {
+        return tokenCacheSavePromise;
+    }
+
+    const entries = Array.from(tokenCache.entries());
+    tokenCacheDirty = false;
+    lastTokenCacheSaveTime = Date.now();
+
+    tokenCacheSavePromise = (async () => {
+        try {
+            console.debug('Chat Completions: saving token cache');
+            await objectStore.setItem('tokenCache', entries);
+        } catch (e) {
+            tokenCacheDirty = true;
+            console.log('Chat Completions: unable to save token cache', e);
+        } finally {
+            tokenCacheSavePromise = null;
+        }
+    })();
+
+    return tokenCacheSavePromise;
+}
+
 export async function saveTokenCache() {
-    try {
-        console.debug('Chat Completions: saving token cache');
-        await objectStore.setItem('tokenCache', tokenCache);
-    } catch (e) {
-        console.log('Chat Completions: unable to save token cache', e);
+    if (!tokenCacheDirty) {
+        return;
+    }
+
+    const elapsed = Date.now() - lastTokenCacheSaveTime;
+    const remaining = TOKEN_CACHE_SAVE_INTERVAL_MS - elapsed;
+
+    if (remaining <= 0) {
+        if (tokenCacheSaveTimer !== null) {
+            clearTimeout(tokenCacheSaveTimer);
+            tokenCacheSaveTimer = null;
+        }
+        await flushTokenCache();
+    } else if (tokenCacheSaveTimer === null) {
+        tokenCacheSaveTimer = setTimeout(() => {
+            tokenCacheSaveTimer = null;
+            void flushTokenCache();
+        }, remaining);
     }
 }
 
 async function resetTokenCache() {
     try {
         console.debug('Chat Completions: resetting token cache');
-        Object.keys(tokenCache).forEach(key => delete tokenCache[key]);
+        if (tokenCacheSaveTimer !== null) {
+            clearTimeout(tokenCacheSaveTimer);
+            tokenCacheSaveTimer = null;
+        }
+        tokenCache.clear();
+        tokenCacheDirty = false;
         await objectStore.removeItem('tokenCache');
         toastr.success('Token cache cleared. Please reload the chat to re-tokenize it.');
     } catch (e) {
@@ -280,44 +409,65 @@ export function getTokenizerBestMatch(forApi?: string) {
     return tokenizers.NONE;
 }
 
-/**
- * Calls the underlying tokenizer model to the token count for a string.
- * @param {number} type Tokenizer type.
- * @param {string} str String to tokenize.
- * @returns {number} Token count.
- */
-function callTokenizer(type: number, str: string) {
-    if (type === tokenizers.NONE || type === tokenizers.API_CURRENT || type === tokenizers.API_KOBOLD || type === tokenizers.API_TEXTGENERATIONWEBUI) {
-        return guesstimate(str);
-    }
-
-    const endpointUrl = TOKENIZER_URLS[type]?.count;
-    if (!endpointUrl) {
-        console.warn('Unknown tokenizer type', type);
-        return apiFailureTokenCount(str);
-    }
-    return countTokensFromServer(endpointUrl, str);
+function isLocalEstimateTokenizer(type: number): boolean {
+    return type === tokenizers.NONE || type === tokenizers.API_CURRENT || type === tokenizers.API_KOBOLD || type === tokenizers.API_TEXTGENERATIONWEBUI;
 }
 
-/**
- * Calls the underlying tokenizer model to the token count for a string.
- * @param {number} type Tokenizer type.
- * @param {string} str String to tokenize.
- * @returns {Promise<number>} Token count.
- */
-function callTokenizerAsync(type: number, str: string): Promise<number> {
-    return new Promise(resolve => {
-        if (type === tokenizers.NONE || type === tokenizers.API_CURRENT || type === tokenizers.API_KOBOLD || type === tokenizers.API_TEXTGENERATIONWEBUI) {
-            return resolve(guesstimate(str));
-        }
-
-        const endpointUrl = TOKENIZER_URLS[type]?.count;
-        if (!endpointUrl) {
-            console.warn('Unknown tokenizer type', type);
-            return resolve(apiFailureTokenCount(str));
-        }
-        return countTokensFromServer(endpointUrl, str, resolve);
+async function postJson<T>(url: string, body: unknown): Promise<T> {
+    const response = await fetch(url, {
+        method: 'POST',
+        headers: getRequestHeaders(),
+        body: JSON.stringify(body),
     });
+
+    if (!response.ok) {
+        throw new Error(`HTTP ${response.status} ${response.statusText}`);
+    }
+
+    return await response.json() as T;
+}
+
+async function callTokenizerAsync(type: number, str: string): Promise<{ count: number; exact: boolean }> {
+    if (isLocalEstimateTokenizer(type)) {
+        return { count: guesstimate(str), exact: false };
+    }
+
+    let endpointUrl = TOKENIZER_URLS[type]?.count;
+    if (!endpointUrl) {
+        console.warn('Unknown tokenizer type', type);
+        return { count: apiFailureTokenCount(str), exact: false };
+    }
+
+    if (type === tokenizers.OPENAI) {
+        endpointUrl += `?model=${encodeURIComponent(getTokenizerModel())}`;
+    }
+
+    return countTokensFromServerAsync(endpointUrl, str);
+}
+
+function getTokenizerCacheKey(tokenizerType: number, str: string): string {
+    const hash = getStringHash(str);
+    const modelSuffix = tokenizerType === tokenizers.OPENAI ? `-${getTokenizerModel()}` : '';
+    return `${tokenizerType}${modelSuffix}-${hash}+0`;
+}
+
+function warmTokenizerCache(tokenizerType: number, str: string, cacheKey: string): void {
+    if (inFlightWarmKeys.has(cacheKey)) {
+        return;
+    }
+    inFlightWarmKeys.add(cacheKey);
+    void callTokenizerAsync(tokenizerType, str)
+        .then(({ count, exact }) => {
+            if (exact && !Number.isNaN(count)) {
+                tokenCacheSet(cacheKey, count);
+            }
+        })
+        .catch(() => {
+            // Best-effort background cache warming
+        })
+        .finally(() => {
+            inFlightWarmKeys.delete(cacheKey);
+        });
 }
 
 /**
@@ -332,7 +482,6 @@ export async function getTokenCountAsync(str, padding = undefined) {
     }
 
     let tokenizerType = power_user.tokenizer;
-    let modelHash = '';
 
     if (main_api === 'openai') {
         if (padding === power_user.token_padding) {
@@ -348,31 +497,164 @@ export async function getTokenCountAsync(str, padding = undefined) {
         tokenizerType = getTokenizerBestMatch(main_api);
     }
 
-    if (padding === undefined) {
-        padding = 0;
+    const resolvedPadding = padding ?? 0;
+
+    if (isLocalEstimateTokenizer(tokenizerType)) {
+        return guesstimate(str) + resolvedPadding;
     }
 
-    const cacheObject = getTokenCacheObject();
-    const hash = getStringHash(str);
-    const cacheKey = `${tokenizerType}-${hash}${modelHash}+${padding}`;
-
-    if (typeof cacheObject[cacheKey] === 'number') {
-        return cacheObject[cacheKey];
+    const cacheKey = getTokenizerCacheKey(tokenizerType, str);
+    const cached = tokenCacheGet(cacheKey);
+    if (typeof cached === 'number') {
+        return cached + resolvedPadding;
     }
 
-    const result = (await callTokenizerAsync(tokenizerType, str)) + padding;
+    const { count: baseCount, exact } = await callTokenizerAsync(tokenizerType, str);
 
-    if (isNaN(result)) {
+    if (isNaN(baseCount)) {
         console.warn('Token count calculation returned NaN');
         return 0;
     }
 
-    cacheObject[cacheKey] = result;
-    return result;
+    if (exact) {
+        tokenCacheSet(cacheKey, baseCount);
+    }
+    return baseCount + resolvedPadding;
+}
+
+/**
+ * Gets token counts for an array of strings using a single batched server request for cache misses.
+ * Falls back gracefully to individual `getTokenCountAsync` calls if the batch endpoint fails.
+ * @param {string[]} texts Strings to tokenize.
+ * @param {number} [padding=0] Optional padding tokens per non-empty string.
+ * @returns {Promise<number[]>} Token counts in the same order as `texts`.
+ */
+export async function getTokenCountBatchAsync(texts: string[], padding = 0): Promise<number[]> {
+    if (!Array.isArray(texts) || texts.length === 0) {
+        return [];
+    }
+
+    let tokenizerType = power_user.tokenizer;
+
+    if (main_api === 'openai') {
+        if (padding !== 0 && padding === power_user.token_padding) {
+            // For main "shadow" prompt building
+            tokenizerType = tokenizers.NONE;
+        } else {
+            const results = Array.from({ length: texts.length }, () => 0);
+            const nonEmptyIndices: number[] = [];
+            const messages: { content: string }[] = [];
+            for (let i = 0; i < texts.length; i++) {
+                const str = texts[i];
+                if (typeof str === 'string' && str.length > 0) {
+                    nonEmptyIndices.push(i);
+                    messages.push({ content: str });
+                }
+            }
+            if (messages.length === 0) {
+                return results;
+            }
+            const counts = await countTokensOpenAIBatchAsync(messages, true);
+            for (let i = 0; i < nonEmptyIndices.length; i++) {
+                results[nonEmptyIndices[i]] = counts[i] ?? 0;
+            }
+            return results;
+        }
+    }
+
+    if (tokenizerType === tokenizers.BEST_MATCH) {
+        tokenizerType = getTokenizerBestMatch(main_api);
+    }
+
+    const resolvedPadding = padding ?? 0;
+
+    if (isLocalEstimateTokenizer(tokenizerType)) {
+        return texts.map((str) => (typeof str !== 'string' || !str.length ? 0 : guesstimate(str) + resolvedPadding));
+    }
+
+    const results = Array.from({ length: texts.length }, () => 0);
+    const missedByKey = new Map<string, { text: string; indices: number[] }>();
+
+    for (let i = 0; i < texts.length; i++) {
+        const str = texts[i];
+        if (typeof str !== 'string' || !str.length) {
+            results[i] = 0;
+            continue;
+        }
+
+        const cacheKey = getTokenizerCacheKey(tokenizerType, str);
+        const cached = tokenCacheGet(cacheKey);
+        if (typeof cached === 'number') {
+            results[i] = cached + resolvedPadding;
+            continue;
+        }
+
+        let entry = missedByKey.get(cacheKey);
+        if (!entry) {
+            entry = { text: str, indices: [] };
+            missedByKey.set(cacheKey, entry);
+        }
+        entry.indices.push(i);
+    }
+
+    if (missedByKey.size === 0) {
+        return results;
+    }
+
+    const batchUrl = TOKENIZER_URLS[tokenizerType]?.batch;
+    if (!batchUrl) {
+        return Promise.all(texts.map((text) => getTokenCountAsync(text, resolvedPadding)));
+    }
+
+    const missedKeys = Array.from(missedByKey.keys());
+    const missedTexts = missedKeys.map((key) => missedByKey.get(key)!.text);
+
+    try {
+        const isOpenAI = tokenizerType === tokenizers.OPENAI;
+        const model = isOpenAI ? getTokenizerModel() : undefined;
+        const url = isOpenAI ? `${batchUrl}?model=${encodeURIComponent(model)}` : batchUrl;
+        const payload = isOpenAI ? { model, texts: missedTexts } : { texts: missedTexts };
+        const data = await postJson<{ counts?: number[] }>(url, payload);
+
+        if (!Array.isArray(data?.counts) || data.counts.length !== missedTexts.length) {
+            throw new Error('Invalid batch tokenizer response');
+        }
+
+        for (let i = 0; i < missedKeys.length; i++) {
+            const key = missedKeys[i];
+            const entry = missedByKey.get(key)!;
+            const rawCount = Number(data.counts[i]);
+            if (Number.isNaN(rawCount)) {
+                console.warn('Token count calculation returned NaN');
+                for (const idx of entry.indices) {
+                    results[idx] = 0;
+                }
+            } else {
+                tokenCacheSet(key, rawCount);
+                for (const idx of entry.indices) {
+                    results[idx] = rawCount + resolvedPadding;
+                }
+            }
+        }
+
+        return results;
+    } catch (error) {
+        console.warn('Batch tokenizer request failed, falling back to individual requests', error);
+        const fallbackCounts = await Promise.all(missedTexts.map((text) => getTokenCountAsync(text, resolvedPadding)));
+        for (let i = 0; i < missedKeys.length; i++) {
+            const entry = missedByKey.get(missedKeys[i])!;
+            const count = fallbackCounts[i] ?? 0;
+            for (const idx of entry.indices) {
+                results[idx] = count;
+            }
+        }
+        return results;
+    }
 }
 
 /**
  * Gets the token count for a string using the current model tokenizer.
+ * Returns the cached count when available, or a fast UTF-8 byte-ratio estimate while warming the cache asynchronously.
  * @param {string} str String to tokenize
  * @param {number | undefined} padding Optional padding tokens. Defaults to 0.
  * @returns {number} Token count.
@@ -384,7 +666,6 @@ export function getTokenCount(str, padding = undefined) {
     }
 
     let tokenizerType = power_user.tokenizer;
-    let modelHash = '';
 
     if (main_api === 'openai') {
         if (padding === power_user.token_padding) {
@@ -400,27 +681,20 @@ export function getTokenCount(str, padding = undefined) {
         tokenizerType = getTokenizerBestMatch(main_api);
     }
 
-    if (padding === undefined) {
-        padding = 0;
+    const resolvedPadding = padding ?? 0;
+
+    if (isLocalEstimateTokenizer(tokenizerType)) {
+        return guesstimate(str) + resolvedPadding;
     }
 
-    const cacheObject = getTokenCacheObject();
-    const hash = getStringHash(str);
-    const cacheKey = `${tokenizerType}-${hash}${modelHash}+${padding}`;
-
-    if (typeof cacheObject[cacheKey] === 'number') {
-        return cacheObject[cacheKey];
+    const cacheKey = getTokenizerCacheKey(tokenizerType, str);
+    const cached = tokenCacheGet(cacheKey);
+    if (typeof cached === 'number') {
+        return cached + resolvedPadding;
     }
 
-    const result = callTokenizer(tokenizerType, str) + padding;
-
-    if (isNaN(result)) {
-        console.warn('Token count calculation returned NaN');
-        return 0;
-    }
-
-    cacheObject[cacheKey] = result;
-    return result;
+    warmTokenizerCache(tokenizerType, str, cacheKey);
+    return guesstimate(str) + resolvedPadding;
 }
 
 /**
@@ -477,7 +751,7 @@ export function getTokenizerModel() {
 
     // And for OpenRouter (if not a site model, then it's impossible to determine the tokenizer)
     if (main_api == 'openai' && oai_settings.chat_completion_source == chat_completion_sources.OPENROUTER && oai_settings.openrouter_model) {
-        const model = model_list.find(x => x.id === oai_settings.openrouter_model);
+        const model = getModelById(oai_settings.openrouter_model);
 
         if (model?.architecture?.tokenizer === 'Llama2') {
             return llamaTokenizer;
@@ -664,52 +938,103 @@ export function getTokenizerModel() {
     return turboTokenizer;
 }
 
+function estimateOpenAIMessageTokens(message: any, model: string): number {
+    if (typeof message === 'string') {
+        return guesstimate(message);
+    }
+    if (!message || typeof message !== 'object') {
+        return 0;
+    }
+
+    let text = '';
+    if (typeof message.content === 'string') {
+        text = message.content;
+    } else if (Array.isArray(message.content)) {
+        text = message.content
+            .map((part) => (typeof part?.text === 'string' ? part.text : ''))
+            .join('');
+    } else {
+        text = JSON.stringify(message);
+    }
+
+    if (typeof message.name === 'string') {
+        text += message.name;
+    }
+
+    const baseEstimate = guesstimate(text);
+    // Include framing overhead for full chat message objects so subtracting 2 when !full never goes negative
+    if (typeof message.role === 'string' && model !== 'claude') {
+        return baseEstimate + 6;
+    }
+    return baseEstimate;
+}
+
 /**
+ * Returns the token count for messages using the OpenAI tokenizer without synchronous XHR.
+ * Uses cached exact counts when present and falls back to a fast UTF-8 byte-ratio estimate while warming the cache asynchronously.
  * @param {any[] | Object} messages
+ * @param {boolean} [full=false]
  * @deprecated Use countTokensOpenAIAsync instead.
  */
 export function countTokensOpenAI(messages, full = false) {
-    const tokenizerEndpoint = `/api/tokenizers/openai/count?model=${getTokenizerModel()}`;
-    const cacheObject = getTokenCacheObject();
-
     if (!Array.isArray(messages)) {
         messages = [messages];
     }
 
+    if (messages.length === 0) {
+        return 0;
+    }
+
+    const model = getTokenizerModel();
+    const effectiveFull = full || model === 'claude';
+
     let token_count = 0;
+    const toWarm: { key: string; message: any }[] = [];
 
     for (const message of messages) {
-        const model = getTokenizerModel();
-
-        if (model === 'claude') {
-            full = true;
-        }
-
         const hash = getStringHash(JSON.stringify(message));
         const cacheKey = `${model}-${hash}`;
-        const cachedCount = cacheObject[cacheKey];
+        const cachedCount = tokenCacheGet(cacheKey);
 
         if (typeof cachedCount === 'number') {
             token_count += cachedCount;
         } else {
-            jQuery.ajax({
-                async: false,
-                type: 'POST', //
-                url: tokenizerEndpoint,
-                data: JSON.stringify([message]),
-                dataType: 'json',
-                contentType: 'application/json',
-                success: function (data) {
-                    token_count += Number(data.token_count);
-                    cacheObject[cacheKey] = Number(data.token_count);
-                },
-            });
+            token_count += estimateOpenAIMessageTokens(message, model);
+            if (!inFlightWarmKeys.has(cacheKey)) {
+                inFlightWarmKeys.add(cacheKey);
+                toWarm.push({ key: cacheKey, message });
+            }
         }
     }
 
-    if (!full) token_count -= 2;
+    if (toWarm.length > 0) {
+        void countTokensOpenAIBatchAsync(toWarm.map((item) => item.message), true)
+            .catch(() => {
+                // Best-effort background cache warming
+            })
+            .finally(() => {
+                for (const item of toWarm) {
+                    inFlightWarmKeys.delete(item.key);
+                }
+            });
+    }
+
+    if (!effectiveFull) token_count -= 2;
 
     return token_count;
+}
+
+async function fetchOpenAIMessageTokenCount(tokenizerEndpoint: string, message: any, model: string): Promise<{ count: number; exact: boolean }> {
+    try {
+        const data = await postJson<{ token_count?: number }>(tokenizerEndpoint, [message]);
+        const count = Number(data?.token_count);
+        if (!Number.isNaN(count)) {
+            return { count, exact: true };
+        }
+    } catch (error) {
+        console.error('Error counting OpenAI tokens', error);
+    }
+    return { count: estimateOpenAIMessageTokens(message, model), exact: false };
 }
 
 /**
@@ -719,102 +1044,148 @@ export function countTokensOpenAI(messages, full = false) {
  * @returns {Promise<number>} Token count.
  */
 export async function countTokensOpenAIAsync(messages, full = false) {
-    const tokenizerEndpoint = `/api/tokenizers/openai/count?model=${getTokenizerModel()}`;
-    const cacheObject = getTokenCacheObject();
+    const model = getTokenizerModel();
+    const tokenizerEndpoint = `/api/tokenizers/openai/count?model=${encodeURIComponent(model)}`;
 
     if (!Array.isArray(messages)) {
         messages = [messages];
     }
 
+    if (messages.length === 0) {
+        return 0;
+    }
+
+    const effectiveFull = full || model === 'claude';
     let token_count = 0;
+    const uncached: { cacheKey: string; message: any }[] = [];
 
     for (const message of messages) {
-        const model = getTokenizerModel();
-
-        if (model === 'claude') {
-            full = true;
-        }
-
         const hash = getStringHash(JSON.stringify(message));
         const cacheKey = `${model}-${hash}`;
-        const cachedCount = cacheObject[cacheKey];
+        const cachedCount = tokenCacheGet(cacheKey);
 
         if (typeof cachedCount === 'number') {
             token_count += cachedCount;
         } else {
-            const data = await jQuery.ajax({
-                async: true,
-                type: 'POST', //
-                url: tokenizerEndpoint,
-                data: JSON.stringify([message]),
-                dataType: 'json',
-                contentType: 'application/json',
-            });
-
-            token_count += Number(data.token_count);
-            cacheObject[cacheKey] = Number(data.token_count);
+            uncached.push({ cacheKey, message });
         }
     }
 
-    if (!full) token_count -= 2;
+    if (uncached.length > 0) {
+        const counts = await Promise.all(
+            uncached.map(async ({ cacheKey, message }) => {
+                const { count, exact } = await fetchOpenAIMessageTokenCount(tokenizerEndpoint, message, model);
+                if (exact) {
+                    tokenCacheSet(cacheKey, count);
+                }
+                return count;
+            }),
+        );
+        for (const count of counts) {
+            token_count += count;
+        }
+    }
+
+    if (!effectiveFull) token_count -= 2;
 
     return token_count;
 }
 
 /**
- * Gets the token cache object for the current chat.
- * @returns {Object} Token cache object for the current chat.
+ * Counts tokens for an array of OpenAI message objects in a single batched HTTP request for cache misses.
+ * Populates the cache and returns per-message token counts in the same order as `messages`.
+ * Falls back gracefully to individual `countTokensOpenAIAsync` calls if the batch endpoint fails.
+ * @param {any[]} messages Array of message objects to tokenize.
+ * @param {boolean} [full=false] Whether to include full padding tokens (no -2 adjustment).
+ * @returns {Promise<number[]>} Token counts corresponding to each message.
  */
-function getTokenCacheObject() {
-    let chatId = 'undefined';
+export async function countTokensOpenAIBatchAsync(messages: any[], full = false): Promise<number[]> {
+    if (!Array.isArray(messages) || messages.length === 0) {
+        return [];
+    }
 
-    try {
-        if (selected_group) {
-            chatId = groups.find(x => x.id == selected_group)?.chat_id;
-        } else if (this_chid !== undefined) {
-            chatId = characters[this_chid].chat;
+    const model = getTokenizerModel();
+    const effectiveFull = full || model === 'claude';
+    const rawCounts = Array.from({ length: messages.length }, () => 0);
+    const missedByKey = new Map<string, { message: any; indices: number[] }>();
+
+    for (let i = 0; i < messages.length; i++) {
+        const message = messages[i];
+        const hash = getStringHash(JSON.stringify(message));
+        const cacheKey = `${model}-${hash}`;
+        const cachedCount = tokenCacheGet(cacheKey);
+
+        if (typeof cachedCount === 'number') {
+            rawCounts[i] = cachedCount;
+        } else {
+            let entry = missedByKey.get(cacheKey);
+            if (!entry) {
+                entry = { message, indices: [] };
+                missedByKey.set(cacheKey, entry);
+            }
+            entry.indices.push(i);
         }
-    } catch {
-        console.log('No character / group selected. Using default cache item');
     }
 
-    if (typeof tokenCache[chatId] !== 'object') {
-        tokenCache[chatId] = {};
+    if (missedByKey.size > 0) {
+        const missedKeys = Array.from(missedByKey.keys());
+        const missedMessages = missedKeys.map((key) => missedByKey.get(key)!.message);
+
+        try {
+            const batchEndpoint = `/api/tokenizers/openai/count-batch?model=${encodeURIComponent(model)}`;
+            const data = await postJson<{ counts?: number[] }>(batchEndpoint, {
+                model,
+                messages: missedMessages,
+            });
+
+            if (!Array.isArray(data?.counts) || data.counts.length !== missedMessages.length) {
+                throw new Error('Invalid OpenAI batch tokenizer response');
+            }
+
+            for (let i = 0; i < missedKeys.length; i++) {
+                const key = missedKeys[i];
+                const entry = missedByKey.get(key)!;
+                const rawCount = Number(data.counts[i]);
+                const resolvedCount = Number.isNaN(rawCount) ? estimateOpenAIMessageTokens(entry.message, model) : rawCount;
+                if (!Number.isNaN(rawCount)) {
+                    tokenCacheSet(key, rawCount);
+                }
+                for (const idx of entry.indices) {
+                    rawCounts[idx] = resolvedCount;
+                }
+            }
+        } catch (error) {
+            console.warn('OpenAI batch tokenizer request failed, falling back to individual requests', error);
+            const fallbackCounts = await Promise.all(missedMessages.map((msg) => countTokensOpenAIAsync(msg, true)));
+            for (let i = 0; i < missedKeys.length; i++) {
+                const entry = missedByKey.get(missedKeys[i])!;
+                const rawCount = fallbackCounts[i] ?? 0;
+                for (const idx of entry.indices) {
+                    rawCounts[idx] = rawCount;
+                }
+            }
+        }
     }
 
-    return tokenCache[String(chatId)];
+    return effectiveFull ? rawCounts : rawCounts.map((count) => count - 2);
 }
 
 /**
- * Count tokens using the server API.
+ * Count tokens asynchronously using the server API via fetch.
  * @param {string} endpoint API endpoint.
  * @param {string} str String to tokenize.
- * @param {function} [resolve] Promise resolve function.s
- * @returns {number} Token count.
+ * @returns {Promise<number>} Token count.
  */
-function countTokensFromServer(endpoint: string, str: string, resolve?: (count: number) => void) {
-    const isAsync = typeof resolve === 'function';
-    let tokenCount = 0;
-
-    jQuery.ajax({
-        async: isAsync,
-        type: 'POST',
-        url: endpoint,
-        data: JSON.stringify({ text: str }),
-        dataType: 'json',
-        contentType: 'application/json',
-        success: function (data) {
-            if (typeof data.count === 'number') {
-                tokenCount = data.count;
-            } else {
-                tokenCount = apiFailureTokenCount(str);
-            }
-
-            isAsync && resolve(tokenCount);
-        },
-    });
-
-    return tokenCount;
+async function countTokensFromServerAsync(endpoint: string, str: string): Promise<{ count: number; exact: boolean }> {
+    try {
+        const data = await postJson<{ count?: number }>(endpoint, { text: str });
+        if (typeof data?.count === 'number' && !Number.isNaN(data.count)) {
+            return { count: data.count, exact: true };
+        }
+        return { count: apiFailureTokenCount(str), exact: false };
+    } catch {
+        return { count: apiFailureTokenCount(str), exact: false };
+    }
 }
 
 function apiFailureTokenCount(str: string) {
@@ -940,6 +1311,13 @@ export function decodeTextTokens(tokenizerType: number, ids: number[]) {
 
 export async function initTokenizers() {
     await loadTokenCache();
+    if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'hidden' && tokenCacheDirty) {
+                void flushTokenCache();
+            }
+        });
+    }
     registerDebugFunction('resetTokenCache', 'Reset token cache', 'Purges the calculated token counts. Use this if you want to force a full re-tokenization of all chats or suspect the token counts are wrong.', resetTokenCache);
 }
 

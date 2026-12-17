@@ -98,6 +98,109 @@ export const DEFAULT_WEIGHT = 100;
 export const MAX_SCAN_DEPTH = 1000;
 const MAX_COMMENT_LENGTH = 100;
 const KNOWN_DECORATORS = ['@@activate', '@@dont_activate'];
+const REGEX_CACHE_MAX_SIZE = 2000;
+
+/**
+ * Bounded LRU cache backed by Map insertion order.
+ * Values must not be `undefined`, since `undefined` signals a cache miss.
+ */
+class BoundedLruCache<K, V> {
+    #maxSize: number;
+    #map = new Map<K, V>();
+
+    constructor(maxSize: number) {
+        this.#maxSize = maxSize;
+    }
+
+    get(key: K): V | undefined {
+        const value = this.#map.get(key);
+        if (value === undefined) {
+            return undefined;
+        }
+        // Refresh recency
+        this.#map.delete(key);
+        this.#map.set(key, value);
+        return value;
+    }
+
+    set(key: K, value: V): void {
+        if (this.#map.has(key)) {
+            this.#map.delete(key);
+        } else if (this.#map.size >= this.#maxSize) {
+            const oldest = this.#map.keys().next();
+            if (!oldest.done) {
+                this.#map.delete(oldest.value);
+            }
+        }
+        this.#map.set(key, value);
+    }
+}
+
+const parsedRegexCache = new BoundedLruCache<string, RegExp | null>(REGEX_CACHE_MAX_SIZE);
+const wholeWordRegexCache = new BoundedLruCache<string, RegExp>(REGEX_CACHE_MAX_SIZE);
+
+/**
+ * Internal cached parser for slash-delimited regex strings.
+ * Callers MUST reset `lastIndex = 0` before `.test()`/`.exec()` on the returned RegExp.
+ * @param {string} input - A delimited regex string
+ * @returns {RegExp|null} Cached RegExp instance or null if invalid
+ */
+function parseRegexCached(input: string): RegExp | null {
+    // Fast-path plaintext keys that cannot match `/pattern/flags`
+    if (typeof input !== 'string' || input.length < 3 || input.charCodeAt(0) !== 47) {
+        return null;
+    }
+
+    const cached = parsedRegexCache.get(input);
+    if (cached !== undefined) {
+        return cached;
+    }
+
+    // Extracting the regex pattern and flags
+    const match = input.match(/^\/([\w\W]+?)\/([gimsuy]*)$/);
+    if (!match) {
+        parsedRegexCache.set(input, null);
+        return null; // Not a valid regex format
+    }
+
+    let [, pattern, flags] = match;
+
+    // If we find any unescaped slash delimiter, we also exit out.
+    // JS doesn't care about delimiters inside regex patterns, but for this to be a valid regex outside of our implementation,
+    // we have to make sure that our delimiter is correctly escaped. Or every other engine would fail.
+    if (pattern.match(/(^|[^\\])\//)) {
+        parsedRegexCache.set(input, null);
+        return null;
+    }
+
+    // Now we need to actually unescape the slash delimiters, because JS doesn't care about delimiters
+    pattern = pattern.replace('\\/', '/');
+
+    // Then we return the regex. If it fails, it was invalid syntax.
+    try {
+        const regex = new RegExp(pattern, flags);
+        parsedRegexCache.set(input, regex);
+        return regex;
+    } catch {
+        parsedRegexCache.set(input, null);
+        return null;
+    }
+}
+
+/**
+ * Gets a cached whole-word boundary RegExp for a transformed single-word key.
+ * @param {string} transformedKey - Plaintext key already transformed for case sensitivity
+ * @returns {RegExp} Cached boundary RegExp
+ */
+function getWholeWordRegexCached(transformedKey: string): RegExp {
+    let regex = wholeWordRegexCache.get(transformedKey);
+    if (!regex) {
+        // Use custom boundaries to include punctuation and other non-alphanumeric characters
+        regex = new RegExp(`(?:^|\\W)(${escapeRegex(transformedKey)})(?:$|\\W)`);
+        wholeWordRegexCache.set(transformedKey, regex);
+    }
+    return regex;
+}
 
 // Typedef area
 /**
@@ -233,6 +336,36 @@ class WorldInfoBuffer {
     #startDepth = 0;
 
     /**
+     * Cached depth slice strings keyed by effective depth.
+     */
+    #depthSliceCache = new Map<number, string>();
+
+    /**
+     * Cached haystacks (raw + lazily computed lowercase) keyed by depth, global scan mask, and recurse inclusion.
+     */
+    #haystackCache = new Map<string, { raw: string; lower: string | null }>();
+
+    /**
+     * Most recently retrieved haystack entry for O(1) reference-identity lookup in `matchKeys`.
+     */
+    #lastHaystack: { raw: string; lower: string | null } | null = null;
+
+    /**
+     * Fallback lowercase cache if `matchKeys` is called with a string not coming from the last `get()` call.
+     */
+    #fallbackLowerCache = new Map<string, string>();
+
+    /**
+     * Cached joined inject buffer suffix (invalidated on `addInject`).
+     */
+    #joinedInject: string | null = null;
+
+    /**
+     * Cached joined recurse buffer suffix (invalidated on `addRecurse`).
+     */
+    #joinedRecurse: string | null = null;
+
+    /**
      * Initialize the buffer with the given messages.
      * @param {string[]} messages Array of messages to add to the buffer
      * @param {WIGlobalScanData} globalScanData Chat independent context to be scanned
@@ -260,14 +393,28 @@ class WorldInfoBuffer {
     }
 
     /**
-     * Gets a string that respects the case sensitivity setting
-     * @param {string} str The string to transform
-     * @param {WIScanEntry} entry The entry that triggered the scan
-     * @returns {string} The transformed string
-    */
-    #transformString(str, entry) {
-        const caseSensitive = entry.caseSensitive ?? world_info_case_sensitive;
-        return caseSensitive ? str : str.toLowerCase();
+     * Returns the cached lowercased version of a haystack string.
+     * @param {string} haystack The raw haystack string
+     * @returns {string} The lowercased haystack
+     */
+    #getLowerHaystack(haystack: string): string {
+        if (!haystack) {
+            return '';
+        }
+
+        if (this.#lastHaystack && haystack === this.#lastHaystack.raw) {
+            if (this.#lastHaystack.lower === null) {
+                this.#lastHaystack.lower = haystack.toLowerCase();
+            }
+            return this.#lastHaystack.lower;
+        }
+
+        let lower = this.#fallbackLowerCache.get(haystack);
+        if (lower === undefined) {
+            lower = haystack.toLowerCase();
+            this.#fallbackLowerCache.set(haystack, lower);
+        }
+        return lower;
     }
 
     /**
@@ -292,39 +439,69 @@ class WorldInfoBuffer {
             depth = MAX_SCAN_DEPTH;
         }
 
-        const MATCHER = '\x01';
-        const JOINER = '\n' + MATCHER;
-        let result = MATCHER + this.#depthBuffer.slice(this.#startDepth, depth).join(JOINER);
+        const effectiveDepth = Math.min(depth, this.#depthBuffer.length);
+        const globalScan = this.#globalScanData;
+        const globalMask =
+            (entry.matchPersonaDescription && globalScan?.personaDescription ? 1 : 0) |
+            (entry.matchCharacterDescription && globalScan?.characterDescription ? 2 : 0) |
+            (entry.matchCharacterPersonality && globalScan?.characterPersonality ? 4 : 0) |
+            (entry.matchCharacterDepthPrompt && globalScan?.characterDepthPrompt ? 8 : 0) |
+            (entry.matchScenario && globalScan?.scenario ? 16 : 0) |
+            (entry.matchCreatorNotes && globalScan?.creatorNotes ? 32 : 0);
+        const includeRecurse = this.#recurseBuffer.length > 0 && scanState !== scan_state.MIN_ACTIVATIONS;
+        const cacheKey = `${effectiveDepth}:${globalMask}:${includeRecurse ? 1 : 0}`;
 
-        if (entry.matchPersonaDescription && this.#globalScanData.personaDescription) {
-            result += JOINER + this.#globalScanData.personaDescription;
-        }
-        if (entry.matchCharacterDescription && this.#globalScanData.characterDescription) {
-            result += JOINER + this.#globalScanData.characterDescription;
-        }
-        if (entry.matchCharacterPersonality && this.#globalScanData.characterPersonality) {
-            result += JOINER + this.#globalScanData.characterPersonality;
-        }
-        if (entry.matchCharacterDepthPrompt && this.#globalScanData.characterDepthPrompt) {
-            result += JOINER + this.#globalScanData.characterDepthPrompt;
-        }
-        if (entry.matchScenario && this.#globalScanData.scenario) {
-            result += JOINER + this.#globalScanData.scenario;
-        }
-        if (entry.matchCreatorNotes && this.#globalScanData.creatorNotes) {
-            result += JOINER + this.#globalScanData.creatorNotes;
+        let cached = this.#haystackCache.get(cacheKey);
+        if (!cached) {
+            const MATCHER = '\x01';
+            const JOINER = '\n' + MATCHER;
+
+            let result = this.#depthSliceCache.get(effectiveDepth);
+            if (result === undefined) {
+                result = MATCHER + this.#depthBuffer.slice(this.#startDepth, effectiveDepth).join(JOINER);
+                this.#depthSliceCache.set(effectiveDepth, result);
+            }
+
+            if (globalMask & 1) {
+                result += JOINER + globalScan.personaDescription;
+            }
+            if (globalMask & 2) {
+                result += JOINER + globalScan.characterDescription;
+            }
+            if (globalMask & 4) {
+                result += JOINER + globalScan.characterPersonality;
+            }
+            if (globalMask & 8) {
+                result += JOINER + globalScan.characterDepthPrompt;
+            }
+            if (globalMask & 16) {
+                result += JOINER + globalScan.scenario;
+            }
+            if (globalMask & 32) {
+                result += JOINER + globalScan.creatorNotes;
+            }
+
+            if (this.#injectBuffer.length > 0) {
+                if (this.#joinedInject === null) {
+                    this.#joinedInject = JOINER + this.#injectBuffer.join(JOINER);
+                }
+                result += this.#joinedInject;
+            }
+
+            // Min activations should not include the recursion buffer
+            if (includeRecurse) {
+                if (this.#joinedRecurse === null) {
+                    this.#joinedRecurse = JOINER + this.#recurseBuffer.join(JOINER);
+                }
+                result += this.#joinedRecurse;
+            }
+
+            cached = { raw: result, lower: null };
+            this.#haystackCache.set(cacheKey, cached);
         }
 
-        if (this.#injectBuffer.length > 0) {
-            result += JOINER + this.#injectBuffer.join(JOINER);
-        }
-
-        // Min activations should not include the recursion buffer
-        if (this.#recurseBuffer.length > 0 && scanState !== scan_state.MIN_ACTIVATIONS) {
-            result += JOINER + this.#recurseBuffer.join(JOINER);
-        }
-
-        return result;
+        this.#lastHaystack = cached;
+        return cached.raw;
     }
 
     /**
@@ -336,30 +513,30 @@ class WorldInfoBuffer {
      */
     matchKeys(haystack, needle, entry) {
         // If the needle is a regex, we do regex pattern matching and override all the other options
-        const keyRegex = parseRegexFromString(needle);
+        const keyRegex = parseRegexCached(needle);
         if (keyRegex) {
+            keyRegex.lastIndex = 0;
             return keyRegex.test(haystack);
         }
 
         // Otherwise we do normal matching of plaintext with the chosen entry settings
-        haystack = this.#transformString(haystack, entry);
-        const transformedString = this.#transformString(needle, entry);
+        const caseSensitive = entry.caseSensitive ?? world_info_case_sensitive;
+        const searchHaystack = caseSensitive ? haystack : this.#getLowerHaystack(haystack);
+        const transformedString = caseSensitive ? needle : needle.toLowerCase();
         const matchWholeWords = entry.matchWholeWords ?? world_info_match_whole_words;
 
         if (matchWholeWords) {
-            const keyWords = transformedString.split(/\s+/);
-
-            if (keyWords.length > 1) {
-                return haystack.includes(transformedString);
+            if (/\s/.test(transformedString)) {
+                return searchHaystack.includes(transformedString);
             } else {
-                // Use custom boundaries to include punctuation and other non-alphanumeric characters
-                const regex = new RegExp(`(?:^|\\W)(${escapeRegex(transformedString)})(?:$|\\W)`);
-                if (regex.test(haystack)) {
+                const regex = getWholeWordRegexCached(transformedString);
+                regex.lastIndex = 0;
+                if (regex.test(searchHaystack)) {
                     return true;
                 }
             }
         } else {
-            return haystack.includes(transformedString);
+            return searchHaystack.includes(transformedString);
         }
 
         return false;
@@ -371,6 +548,9 @@ class WorldInfoBuffer {
      */
     addRecurse(message) {
         this.#recurseBuffer.push(message);
+        this.#joinedRecurse = null;
+        this.#haystackCache.clear();
+        this.#lastHaystack = null;
     }
 
     /**
@@ -379,6 +559,9 @@ class WorldInfoBuffer {
      */
     addInject(message) {
         this.#injectBuffer.push(message);
+        this.#joinedInject = null;
+        this.#haystackCache.clear();
+        this.#lastHaystack = null;
     }
 
     /**
@@ -867,6 +1050,75 @@ export const wi_anchor_position = {
     after: 1,
 };
 
+interface PreparedBookCacheEntry {
+    rawData: any;
+    baseEntries: Record<string, any>[];
+    preparedEntries: Record<string, any>[];
+}
+
+/**
+ * Specialized StructuredCloneMap for world info books that also caches
+ * pre-parsed decorators and entry hashes once per cached book revision.
+ */
+class WorldInfoBookCache extends StructuredCloneMap<string, any> {
+    #preparedBooks = new Map<string, PreparedBookCacheEntry>();
+
+    getRaw(key: string): any {
+        return Map.prototype.get.call(this, key);
+    }
+
+    getPreparedBook(worldName: string): PreparedBookCacheEntry | null {
+        const rawData = this.getRaw(worldName);
+        if (!rawData || !rawData.entries) {
+            this.#preparedBooks.delete(worldName);
+            return null;
+        }
+
+        const cached = this.#preparedBooks.get(worldName);
+        if (cached && cached.rawData === rawData) {
+            return cached;
+        }
+
+        const baseEntries: Record<string, any>[] = [];
+        const preparedEntries: Record<string, any>[] = [];
+
+        for (const key of Object.keys(rawData.entries)) {
+            const rawEntry = rawData.entries[key];
+            if (!rawEntry || typeof rawEntry !== 'object') {
+                continue;
+            }
+            const { uid, ...rest } = rawEntry;
+            const baseEntry = { uid, world: worldName, ...rest };
+            baseEntries.push(baseEntry);
+
+            // Preserve exact field order and hash computation from getSortedEntries
+            const [decorators, content] = parseDecorators(baseEntry.content || '');
+            const decoratedEntry = { ...baseEntry, decorators, content };
+            const hash = getStringHash(JSON.stringify(decoratedEntry));
+            preparedEntries.push({ ...decoratedEntry, hash });
+        }
+
+        const entry: PreparedBookCacheEntry = { rawData, baseEntries, preparedEntries };
+        this.#preparedBooks.set(worldName, entry);
+        return entry;
+    }
+
+    override set(key: string, value: any): this {
+        this.#preparedBooks.delete(key);
+        return super.set(key, value);
+    }
+
+    override delete(key: string): boolean {
+        this.#preparedBooks.delete(key);
+        return super.delete(key);
+    }
+
+    override clear(): void {
+        this.#preparedBooks.clear();
+        super.clear();
+    }
+}
+
 /**
  * The cache of all world info data that was loaded from the backend.
  *
@@ -878,7 +1130,7 @@ export const wi_anchor_position = {
  *
  * @type {StructuredCloneMap<string,object>}
  * */
-export const worldInfoCache = new StructuredCloneMap({ cloneOnGet: true, cloneOnSet: false });
+export const worldInfoCache = new WorldInfoBookCache({ cloneOnGet: true, cloneOnSet: false });
 
 /**
  * Gets the world info based on chat messages.
@@ -1000,10 +1252,16 @@ export function setWorldInfoSettings(settings, data) {
         $('#world_info').empty();
     }
 
+    const selectedWorldSet = new Set(selected_world_info);
+    const globalListFragment = document.createDocumentFragment();
+    const editorListFragment = document.createDocumentFragment();
     world_names.forEach((item, i) => {
-        $('#world_info').append(`<option value='${i}'${selected_world_info.includes(item) ? ' selected' : ''}>${item}</option>`);
-        $('#world_editor_select').append(`<option value='${i}'>${item}</option>`);
+        const isSelected = selectedWorldSet.has(item);
+        globalListFragment.appendChild(new Option(item, i.toString(), isSelected, isSelected));
+        editorListFragment.appendChild(new Option(item, i.toString()));
     });
+    $('#world_info').append(globalListFragment);
+    $('#world_editor_select').append(editorListFragment);
 
     $('#world_info_sort_order').val(accountStorage.getItem(SORT_ORDER_KEY) || '0');
     $('#world_info').trigger('change');
@@ -2024,6 +2282,31 @@ export async function showWorldEditor(name) {
     await displayWorldEntries(name, wiData);
 }
 
+async function ensureWorldInfoCached(name: string): Promise<boolean> {
+    if (!name) {
+        return false;
+    }
+
+    if (worldInfoCache.has(name)) {
+        return true;
+    }
+
+    const response = await fetch('/api/worldinfo/get', {
+        method: 'POST',
+        headers: getRequestHeaders(),
+        body: JSON.stringify({ name: name }),
+        cache: 'no-cache',
+    });
+
+    if (response.ok) {
+        const data = await response.json();
+        worldInfoCache.set(name, data);
+        return true;
+    }
+
+    return false;
+}
+
 /**
  * Loads world info from the backend.
  *
@@ -2037,24 +2320,8 @@ export async function loadWorldInfo(name) {
         return;
     }
 
-    if (worldInfoCache.has(name)) {
-        return worldInfoCache.get(name);
-    }
-
-    const response = await fetch('/api/worldinfo/get', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ name: name }),
-        cache: 'no-cache',
-    });
-
-    if (response.ok) {
-        const data = await response.json();
-        worldInfoCache.set(name, data);
-        return data;
-    }
-
-    return null;
+    const loaded = await ensureWorldInfoCached(name);
+    return loaded ? worldInfoCache.get(name) : null;
 }
 
 export async function updateWorldInfoList() {
@@ -2071,14 +2338,19 @@ export async function updateWorldInfoList() {
         $('#world_info').find('option[value!=""]').remove();
         $('#world_editor_select').find('option[value!=""]').remove();
 
+        const selectedWorldSet = new Set(selected_world_info);
+        const globalListFragment = document.createDocumentFragment();
+        const editorListFragment = document.createDocumentFragment();
         world_names.forEach((item, i) => {
             const globalListOption = new Option(item, i.toString());
-            globalListOption.selected = selected_world_info.includes(item);
+            globalListOption.selected = selectedWorldSet.has(item);
             const editorListOption = new Option(item, i.toString());
             editorListOption.selected = editorSelected === item;
-            $('#world_info').append(globalListOption);
-            $('#world_editor_select').append(editorListOption);
+            globalListFragment.appendChild(globalListOption);
+            editorListFragment.appendChild(editorListOption);
         });
+        $('#world_info').append(globalListFragment);
+        $('#world_editor_select').append(editorListFragment);
     }
 }
 
@@ -2885,7 +3157,7 @@ function customTokenizer(input, _selection, callback) {
  * @returns {boolean} Whether this would be a valid regex that can be parsed and executed
  */
 function isValidRegex(input) {
-    return parseRegexFromString(input) !== null;
+    return parseRegexCached(input) !== null;
 }
 
 /**
@@ -2898,30 +3170,8 @@ function isValidRegex(input) {
  * @returns {RegExp|null} The regex object, or null if not a valid regex
  */
 export function parseRegexFromString(input) {
-    // Extracting the regex pattern and flags
-    let match = input.match(/^\/([\w\W]+?)\/([gimsuy]*)$/);
-    if (!match) {
-        return null; // Not a valid regex format
-    }
-
-    let [, pattern, flags] = match;
-
-    // If we find any unescaped slash delimiter, we also exit out.
-    // JS doesn't care about delimiters inside regex patterns, but for this to be a valid regex outside of our implementation,
-    // we have to make sure that our delimiter is correctly escaped. Or every other engine would fail.
-    if (pattern.match(/(^|[^\\])\//)) {
-        return null;
-    }
-
-    // Now we need to actually unescape the slash delimiters, because JS doesn't care about delimiters
-    pattern = pattern.replace('\\/', '/');
-
-    // Then we return the regex. If it fails, it was invalid syntax.
-    try {
-        return new RegExp(pattern, flags);
-    } catch (e) {
-        return null;
-    }
+    const cached = parseRegexCached(input);
+    return cached ? new RegExp(cached) : null;
 }
 
 /**
@@ -3104,24 +3354,29 @@ function initCharacterFilterSelect2Helper(characterFilter) {
  * @param {object} params.entry - The entry object containing character filter data.
  */
 function fillCharacterAndTagOptionsHelper({ characterFilter, entry }) {
-    const characters = getContext().characters;
-    characters.forEach((character) => {
+    const context = getContext();
+    const selectedNames = entry.characterFilter?.names?.length ? new Set(entry.characterFilter.names) : null;
+    const selectedTags = entry.characterFilter?.tags?.length ? new Set(entry.characterFilter.tags) : null;
+    const fragment = document.createDocumentFragment();
+
+    context.characters.forEach((character) => {
         const option = document.createElement('option');
         const name = character.avatar.replace(/\.[^/.]+$/, '') ?? character.name;
         option.innerText = name;
-        option.selected = entry.characterFilter?.names?.includes(name);
+        option.selected = Boolean(selectedNames?.has(name));
         option.setAttribute('data-type', 'character');
-        characterFilter.append(option);
+        fragment.appendChild(option);
     });
-    const tags = getContext().tags;
-    tags.forEach((tag) => {
+    context.tags.forEach((tag) => {
         const option = document.createElement('option');
         option.innerText = `[Tag] ${tag.name}`;
-        option.selected = entry.characterFilter?.tags?.includes(tag.id);
+        option.selected = Boolean(selectedTags?.has(tag.id));
         option.value = tag.id;
         option.setAttribute('data-type', 'tag');
-        characterFilter.append(option);
+        fragment.appendChild(option);
     });
+
+    characterFilter.append(fragment);
 }
 
 /**
@@ -4476,11 +4731,24 @@ export async function createNewWorldInfo(worldName, { interactive = false } = {}
     return true;
 }
 
-async function getCharacterLore() {
+async function getClonedLoreEntries(worldName: string, useBaseEntries: boolean): Promise<Record<string, any>[]> {
+    const loaded = await ensureWorldInfoCached(worldName);
+    if (!loaded) {
+        return [];
+    }
+    const preparedBook = worldInfoCache.getPreparedBook(worldName);
+    if (!preparedBook) {
+        return [];
+    }
+    const source = useBaseEntries ? preparedBook.baseEntries : preparedBook.preparedEntries;
+    return source.length ? structuredClone(source) : [];
+}
+
+async function getCharacterLore(useBaseEntries = false) {
     const character = characters[this_chid];
     const name = character?.name;
     /** @type {Set<string>} */
-    let worldsToSearch = new Set();
+    let worldsToSearch = new Set<string>();
 
     const baseWorldName = character?.data?.extensions?.world;
     if (baseWorldName) {
@@ -4515,8 +4783,7 @@ async function getCharacterLore() {
             continue;
         }
 
-        const data = await loadWorldInfo(worldName);
-        const newEntries = data ? Object.keys(data.entries).map((x) => data.entries[x]).map(({ uid, ...rest }) => ({ uid, world: worldName, ...rest })) : [];
+        const newEntries = await getClonedLoreEntries(worldName, useBaseEntries);
         entries = entries.concat(newEntries);
 
         if (!newEntries.length) {
@@ -4528,15 +4795,14 @@ async function getCharacterLore() {
     return entries;
 }
 
-async function getGlobalLore() {
+async function getGlobalLore(useBaseEntries = false) {
     if (!selected_world_info?.length) {
         return [];
     }
 
     let entries = [];
     for (const worldName of selected_world_info) {
-        const data = await loadWorldInfo(worldName);
-        const newEntries = data ? Object.keys(data.entries).map((x) => data.entries[x]).map(({ uid, ...rest }) => ({ uid, world: worldName, ...rest })) : [];
+        const newEntries = await getClonedLoreEntries(worldName, useBaseEntries);
         entries = entries.concat(newEntries);
     }
 
@@ -4545,7 +4811,7 @@ async function getGlobalLore() {
     return entries;
 }
 
-async function getChatLore() {
+async function getChatLore(useBaseEntries = false) {
     const chatWorld = chat_metadata[METADATA_KEY];
 
     if (!chatWorld) {
@@ -4557,15 +4823,14 @@ async function getChatLore() {
         return [];
     }
 
-    const data = await loadWorldInfo(chatWorld);
-    const entries = data ? Object.keys(data.entries).map((x) => data.entries[x]).map(({ uid, ...rest }) => ({ uid, world: chatWorld, ...rest })) : [];
+    const entries = await getClonedLoreEntries(chatWorld, useBaseEntries);
 
     console.debug(`[WI] Chat lore has ${entries.length} entries`, [chatWorld]);
 
     return entries;
 }
 
-async function getPersonaLore() {
+async function getPersonaLore(useBaseEntries = false) {
     const chatWorld = chat_metadata[METADATA_KEY];
     const personaWorld = power_user.persona_description_lorebook;
 
@@ -4583,8 +4848,7 @@ async function getPersonaLore() {
         return [];
     }
 
-    const data = await loadWorldInfo(personaWorld);
-    const entries = data ? Object.keys(data.entries).map((x) => data.entries[x]).map(({ uid, ...rest }) => ({ uid, world: personaWorld, ...rest })) : [];
+    const entries = await getClonedLoreEntries(personaWorld, useBaseEntries);
 
     console.debug(`[WI] Persona lore has ${entries.length} entries`, [personaWorld]);
 
@@ -4593,17 +4857,22 @@ async function getPersonaLore() {
 
 export async function getSortedEntries() {
     try {
+        const hasEntriesLoadedListeners = Boolean(eventSource.events?.[event_types.WORLDINFO_ENTRIES_LOADED]?.length);
         const [
             globalLore,
             characterLore,
             chatLore,
             personaLore,
         ] = await Promise.all([
-            getGlobalLore(),
-            getCharacterLore(),
-            getChatLore(),
-            getPersonaLore(),
+            getGlobalLore(hasEntriesLoadedListeners),
+            getCharacterLore(hasEntriesLoadedListeners),
+            getChatLore(hasEntriesLoadedListeners),
+            getPersonaLore(hasEntriesLoadedListeners),
         ]);
+
+        const ownedClones = hasEntriesLoadedListeners
+            ? new Set<any>([...globalLore, ...characterLore, ...chatLore, ...personaLore])
+            : null;
 
         await eventSource.emit(event_types.WORLDINFO_ENTRIES_LOADED, { globalLore, characterLore, chatLore, personaLore });
 
@@ -4628,19 +4897,24 @@ export async function getSortedEntries() {
         // Chat lore always goes first, then persona lore, then the rest
         entries = [...chatLore.sort(sortFn), ...personaLore.sort(sortFn), ...entries];
 
-        // Calculate hash and parse decorators. Split maps to preserve old hashes.
-        entries = entries.map((entry) => {
-            const [decorators, content] = parseDecorators(entry.content || '');
-            return { ...entry, decorators, content };
-        }).map((entry) => {
-            const hash = getStringHash(JSON.stringify(entry));
-            return { ...entry, hash };
-        });
+        // When WORLDINFO_ENTRIES_LOADED listeners ran, recompute decorators and hashes in case entries were mutated or added.
+        // Otherwise, entries already carry precomputed decorators and hashes from the per-book revision cache.
+        if (hasEntriesLoadedListeners) {
+            // Calculate hash and parse decorators. Split maps to preserve old hashes.
+            entries = entries.map((entry) => {
+                const safeEntry = ownedClones.has(entry) ? entry : structuredClone(entry);
+                const [decorators, content] = parseDecorators(safeEntry.content || '');
+                return { ...safeEntry, decorators, content };
+            }).map((entry) => {
+                const hash = getStringHash(JSON.stringify(entry));
+                return { ...entry, hash };
+            });
+        }
 
         console.debug(`[WI] Found ${entries.length} world lore entries. Sorted by strategy`, Object.entries(world_info_insertion_strategy).find((x) => x[1] === world_info_character_strategy));
 
-        // Need to deep clone the entries to avoid modifying the cached data
-        return structuredClone(entries);
+        // Entries are already fresh single-pass clones from getClonedLoreEntries (or cloned above if listener-injected)
+        return entries;
     } catch (e) {
         console.error(e);
         return [];
@@ -4736,6 +5010,41 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
     let allActivatedEntries = new Map<string, any>();
     let failedProbabilityChecks = new Set();
     let allActivatedText = '';
+    let activatedTokens = 0;
+    const entryTokenCache = new Map<number, Promise<number>>();
+    const substitutedKeyCache = new Map<any, { primary?: Map<any, string>; secondary?: Map<any, string> }>();
+
+    function getSubstitutedKey(entry: any, field: 'primary' | 'secondary', rawKey: any): string {
+        let entryCache = substitutedKeyCache.get(entry);
+        if (!entryCache) {
+            entryCache = {};
+            substitutedKeyCache.set(entry, entryCache);
+        }
+        let fieldCache = entryCache[field];
+        if (!fieldCache) {
+            fieldCache = new Map<any, string>();
+            entryCache[field] = fieldCache;
+        }
+        let substituted = fieldCache.get(rawKey);
+        if (substituted === undefined) {
+            substituted = substituteParams(rawKey);
+            fieldCache.set(rawKey, substituted);
+        }
+        return substituted;
+    }
+
+    function getEntryTokenCount(text: string): Promise<number> {
+        if (!text) {
+            return Promise.resolve(0);
+        }
+        const hash = getStringHash(text);
+        let pending = entryTokenCache.get(hash);
+        if (pending === undefined) {
+            pending = getTokenCountAsync(text);
+            entryTokenCache.set(hash, pending);
+        }
+        return pending;
+    }
 
     let budget = Math.round(world_info_budget * maxContext / 100) || 1;
 
@@ -4915,7 +5224,7 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
 
             // PRIMARY KEYWORDS
             let primaryKeyMatch = entry.key.find(key => {
-                const substituted = substituteParams(key);
+                const substituted = getSubstitutedKey(entry, 'primary', key);
                 return substituted && buffer.matchKeys(textToScan, substituted.trim(), entry);
             });
 
@@ -4947,7 +5256,7 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
                 let hasAnyMatch = false;
                 let hasAllMatch = true;
                 for (let keysecondary of entry.keysecondary) {
-                    const secondarySubstituted = substituteParams(keysecondary);
+                    const secondarySubstituted = getSubstitutedKey(entry, 'secondary', keysecondary);
                     const hasSecondaryMatch = secondarySubstituted && buffer.matchKeys(textToScan, secondarySubstituted.trim(), entry);
 
                     if (hasSecondaryMatch) hasAnyMatch = true;
@@ -5009,17 +5318,73 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
         }
 
 
-        let newContent = '';
-        const textToScanTokens = await getTokenCountAsync(allActivatedText);
-
         filterByInclusionGroups(newEntries, allActivatedEntries, buffer, scanState, timedEffects);
 
         console.debug('[WI] --- PROBABILITY CHECKS ---');
         !newEntries.length && console.debug('[WI] No probability checks to do');
 
-        let ignoresBudget = newEntries.filter(e => e.ignoreBudget).length;
+        type ProbabilityOutcome = 'no_prob' | 'sticky' | 'passed' | 'failed';
+        type CandidateEntry = {
+            entry: any;
+            probabilityOutcome: ProbabilityOutcome;
+            substitutedContent: string;
+            tokens: number;
+        };
+
+        // Pre-evaluate eligible candidates and count their token costs concurrently in O(K)
+        const candidates: CandidateEntry[] = [];
+        const tokenCountPromises: Promise<void>[] = [];
+        const initialOverflowed = token_budget_overflowed;
 
         for (const entry of newEntries) {
+            if (initialOverflowed && !entry.ignoreBudget) {
+                candidates.push({
+                    entry,
+                    probabilityOutcome: 'no_prob',
+                    substitutedContent: '',
+                    tokens: 0,
+                });
+                continue;
+            }
+
+            let probabilityOutcome: ProbabilityOutcome;
+            if (!entry.useProbability || entry.probability === 100) {
+                probabilityOutcome = 'no_prob';
+            } else if (timedEffects.isEffectActive('sticky', entry)) {
+                probabilityOutcome = 'sticky';
+            } else {
+                const rollValue = Math.random() * 100;
+                probabilityOutcome = rollValue <= entry.probability ? 'passed' : 'failed';
+            }
+
+            const candidate: CandidateEntry = {
+                entry,
+                probabilityOutcome,
+                substitutedContent: '',
+                tokens: 0,
+            };
+            candidates.push(candidate);
+
+            if (probabilityOutcome !== 'failed') {
+                candidate.substitutedContent = substituteParams(entry.content);
+                tokenCountPromises.push(
+                    getEntryTokenCount(`${candidate.substitutedContent}\n`).then((tokens) => {
+                        candidate.tokens = tokens;
+                    }),
+                );
+            }
+        }
+
+        if (tokenCountPromises.length > 0) {
+            await Promise.all(tokenCountPromises);
+        }
+
+        let newContentTokens = 0;
+        const entryTokensMap = new Map<any, number>();
+        let ignoresBudget = newEntries.filter(e => e.ignoreBudget).length;
+
+        for (const candidate of candidates) {
+            const { entry } = candidate;
             ignoresBudget -= (entry.ignoreBudget ? 1 : 0);
             if (token_budget_overflowed && !entry.ignoreBudget) {
                 if (ignoresBudget > 0) {
@@ -5028,40 +5393,28 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
                 break;
             }
 
-            function verifyProbability() {
-                // If we don't need to roll, it's always true
-                if (!entry.useProbability || entry.probability === 100) {
+            switch (candidate.probabilityOutcome) {
+                case 'no_prob':
                     console.debug(`WI entry ${entry.uid} does not use probability`);
-                    return true;
-                }
-
-                const isSticky = timedEffects.isEffectActive('sticky', entry);
-                if (isSticky) {
+                    break;
+                case 'sticky':
                     console.debug(`WI entry ${entry.uid} is sticky, does not need to re-roll probability`);
-                    return true;
-                }
-
-                const rollValue = Math.random() * 100;
-                if (rollValue <= entry.probability) {
+                    break;
+                case 'passed':
                     console.debug(`WI entry ${entry.uid} passed probability check of ${entry.probability}%`);
-                    return true;
-                }
-
-                failedProbabilityChecks.add(entry);
-                return false;
-            }
-
-            const success = verifyProbability();
-            if (!success) {
-                console.debug(`WI entry ${entry.uid} failed probability check, removing from activated entries`, entry);
-                continue;
+                    break;
+                case 'failed':
+                    failedProbabilityChecks.add(entry);
+                    console.debug(`WI entry ${entry.uid} failed probability check, removing from activated entries`, entry);
+                    continue;
             }
 
             // Substitute macros inline, for both this checking and also future processing
-            entry.content = substituteParams(entry.content);
-            newContent += `${entry.content}\n`;
+            entry.content = candidate.substitutedContent;
+            entryTokensMap.set(entry, candidate.tokens);
+            newContentTokens += candidate.tokens;
 
-            if (!entry.ignoreBudget && (textToScanTokens + (await getTokenCountAsync(newContent))) >= budget) {
+            if (!entry.ignoreBudget && (activatedTokens + newContentTokens) >= budget) {
                 if (!token_budget_overflowed) {
                     console.debug('[WI] --- BUDGET OVERFLOW CHECK ---');
                     if (world_info_overflow_alert) {
@@ -5144,6 +5497,16 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
             if (text) {
                 buffer.addRecurse(text);
                 allActivatedText = (text + '\n' + allActivatedText);
+                const missingTokenEntries = successfulNewEntriesForRecursion.filter(x => !entryTokensMap.has(x));
+                if (missingTokenEntries.length > 0) {
+                    const missingCounts = await Promise.all(
+                        missingTokenEntries.map(x => getEntryTokenCount(`${x.content}\n`)),
+                    );
+                    missingTokenEntries.forEach((x, i) => entryTokensMap.set(x, missingCounts[i]));
+                }
+                for (const entry of successfulNewEntriesForRecursion) {
+                    activatedTokens += entryTokensMap.get(entry) ?? 0;
+                }
             }
         } else {
             logNextState('[WI] Scan done. No new entries to prompt. Stopping.');
@@ -5183,7 +5546,11 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
             logNextState('[WI] Scan state changed from', scanState, 'to', args.state.next);
             scanState = args.state.next;
         }
+        const prevActivatedText = allActivatedText;
         allActivatedText = args.activated.text;
+        if (allActivatedText !== prevActivatedText) {
+            activatedTokens = await getTokenCountAsync(allActivatedText);
+        }
         currentRecursionDelayLevel = args.recursionDelay.currentLevel;
         budget = args.budget.current;
         token_budget_overflowed = args.budget.overflowed;

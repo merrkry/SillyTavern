@@ -30,6 +30,7 @@ function debouncePromise(func, delay) {
 
 const DEFAULT_DEPTH = 4;
 const DEFAULT_ORDER = 100;
+const DRY_RUN_DEBOUNCE_MS = 150;
 
 /**
  * @enum {number}
@@ -298,6 +299,10 @@ class PromptManager {
     tokenHandler: TokenHandler | null;
     tokenUsage: number;
     error: string | null;
+    needsDryRun: boolean;
+    #dryRunTimer: ReturnType<typeof setTimeout> | null = null;
+    #dryRunGeneration = 0;
+    #drawerObserver: MutationObserver | null = null;
     tryGenerate: () => Promise<any>;
     saveServiceSettings: () => Promise<any>;
     handleToggle: (event: any) => void;
@@ -386,6 +391,9 @@ class PromptManager {
 
         // Error state, contains error message.
         this.error = null;
+
+        // Tracks whether a dry-run recalculation was deferred while hidden
+        this.needsDryRun = false;
 
         /** Dry-run for generate, must return a promise  */
         this.tryGenerate = async () => { };
@@ -783,26 +791,32 @@ class PromptManager {
 
         // Re-render when the character changes.
         eventSource.on(event_types.CHAT_LOADED, (event) => {
-            this.handleCharacterSelected(event);
-            this.saveServiceSettings().then(() => this.renderDebounced());
+            if (this.handleCharacterSelected(event)) {
+                this.saveServiceSettings();
+            }
+            this.renderDebounced();
         });
 
         // Re-render when the character gets edited.
         eventSource.on(event_types.CHARACTER_EDITED, (event) => {
             this.handleCharacterUpdated(event);
-            this.saveServiceSettings().then(() => this.renderDebounced());
+            this.renderDebounced();
         });
 
         // Re-render when the group changes.
         eventSource.on('groupSelected', (event) => {
-            this.handleGroupSelected(event);
-            this.saveServiceSettings().then(() => this.renderDebounced());
+            if (this.handleGroupSelected(event)) {
+                this.saveServiceSettings();
+            }
+            this.renderDebounced();
         });
 
         // Sanitize settings after character has been deleted.
         eventSource.on(event_types.CHARACTER_DELETED, (event) => {
-            this.handleCharacterDeleted(event);
-            this.saveServiceSettings().then(() => this.renderDebounced());
+            if (this.handleCharacterDeleted(event)) {
+                this.saveServiceSettings();
+            }
+            this.renderDebounced();
         });
 
         // Trigger re-render when token settings are changed
@@ -851,7 +865,36 @@ class PromptManager {
         // Re-render prompt manager on world settings update
         eventSource.on(event_types.WORLDINFO_SETTINGS_UPDATED, () => this.renderDebounced());
 
+        // Flush deferred dry-run recalculation once when the containing drawer opens
+        const drawer = this.containerElement?.closest('.drawer-content');
+        if (drawer && typeof MutationObserver !== 'undefined') {
+            this.#drawerObserver?.disconnect();
+            this.#drawerObserver = new MutationObserver(() => {
+                if (this.needsDryRun && this.isContainerVisible()) {
+                    this.needsDryRun = false;
+                    this.render(true);
+                }
+            });
+            this.#drawerObserver.observe(drawer, { attributes: true, attributeFilter: ['class', 'style'] });
+        }
+
         this.log('Initialized');
+    }
+
+    /**
+     * Checks whether the Prompt Manager container is currently visible to the user.
+     * @returns {boolean} True if the container is attached and its drawer is open/visible.
+     */
+    isContainerVisible(): boolean {
+        const container = this.containerElement ?? document.getElementById(this.configuration.containerIdentifier);
+        if (!container || !container.isConnected) {
+            return false;
+        }
+        const drawer = container.closest('.drawer-content');
+        if (drawer && (drawer.classList.contains('closedDrawer') || !drawer.classList.contains('openDrawer'))) {
+            return false;
+        }
+        return container.offsetParent !== null;
     }
 
     /**
@@ -882,8 +925,50 @@ class PromptManager {
         if ('character' === this.configuration.promptOrder.strategy && null === this.activeCharacter) return;
         this.error = null;
 
+        if (true === afterTryGenerate) {
+            if (!this.isContainerVisible()) {
+                this.needsDryRun = true;
+                return;
+            }
+
+            this.needsDryRun = false;
+            if (this.#dryRunTimer !== null) {
+                clearTimeout(this.#dryRunTimer);
+            }
+
+            const generation = ++this.#dryRunGeneration;
+            this.#dryRunTimer = setTimeout(() => {
+                this.#dryRunTimer = null;
+                if (generation !== this.#dryRunGeneration) {
+                    return;
+                }
+                if (!this.isContainerVisible()) {
+                    this.needsDryRun = true;
+                    return;
+                }
+                this.#executeRender(true, generation);
+            }, DRY_RUN_DEBOUNCE_MS);
+            return;
+        }
+
+        if (this.#dryRunTimer !== null) {
+            clearTimeout(this.#dryRunTimer);
+            this.#dryRunTimer = null;
+        }
+        this.#dryRunGeneration++;
+        this.#executeRender(false, this.#dryRunGeneration);
+    }
+
+    #executeRender(afterTryGenerate: boolean, generation: number) {
         waitUntilCondition(() => !is_send_press && !is_group_generating, 1024 * 1024, 100).then(async () => {
             if (true === afterTryGenerate) {
+                if (generation !== this.#dryRunGeneration) {
+                    return;
+                }
+                if (!this.isContainerVisible()) {
+                    this.needsDryRun = true;
+                    return;
+                }
                 // Executed during dry-run for determining context composition
                 this.profileStart('filling context');
                 this.tryGenerate().finally(async () => {
@@ -1131,30 +1216,36 @@ class PromptManager {
     /**
      * Handle the deletion of a character by removing their prompt list and nullifying the active character if it was the one deleted.
      * @param {object} event - The event object containing the character's ID.
-     * @returns void
+     * @returns {boolean} True if prompt_order was mutated.
      */
     handleCharacterDeleted(event) {
-        if ('global' === this.configuration.promptOrder.strategy) return;
-        this.removePromptOrderForCharacter(this.activeCharacter);
-        if (this.activeCharacter.id === event.detail.id) this.activeCharacter = null;
+        if ('global' === this.configuration.promptOrder.strategy) return false;
+        if (!this.activeCharacter) return false;
+        const mutated = this.removePromptOrderForCharacter(this.activeCharacter);
+        if (this.activeCharacter.id === event?.detail?.id) this.activeCharacter = null;
+        return mutated;
     }
 
     /**
      * Handle the selection of a character by setting them as the active character and setting up their prompt list if necessary.
      * @param {object} event - The event object containing the character's ID and character data.
-     * @returns {void}
+     * @returns {boolean} True if prompt_order was mutated.
      */
     handleCharacterSelected(event) {
         if ('global' === this.configuration.promptOrder.strategy) {
             this.activeCharacter = { id: this.configuration.promptOrder.dummyId };
+            return false;
         } else if ('character' === this.configuration.promptOrder.strategy) {
-            console.log('FOO');
             this.activeCharacter = { id: event.detail.id, ...event.detail.character };
             const promptOrder = this.getPromptOrderForCharacter(this.activeCharacter);
 
             // ToDo: These should be passed as parameter or attached to the manager as a set of default options.
             // Set default prompts and order for character.
-            if (0 === promptOrder.length) this.addPromptOrderForCharacter(this.activeCharacter, promptManagerDefaultPromptOrder);
+            if (0 === promptOrder.length) {
+                this.addPromptOrderForCharacter(this.activeCharacter, promptManagerDefaultPromptOrder);
+                return true;
+            }
+            return false;
         } else {
             throw new Error('Unsupported prompt order mode.');
         }
@@ -1164,12 +1255,15 @@ class PromptManager {
      * Set the most recently selected character
      *
      * @param event
+     * @returns {boolean} True if prompt_order was mutated.
      */
     handleCharacterUpdated(event) {
         if ('global' === this.configuration.promptOrder.strategy) {
             this.activeCharacter = { id: this.configuration.promptOrder.dummyId };
+            return false;
         } else if ('character' === this.configuration.promptOrder.strategy) {
             this.activeCharacter = { id: event.detail.id, ...event.detail.character };
+            return false;
         } else {
             throw new Error('Prompt order strategy not supported.');
         }
@@ -1179,16 +1273,22 @@ class PromptManager {
      * Set the most recently selected character group
      *
      * @param event
+     * @returns {boolean} True if prompt_order was mutated.
      */
     handleGroupSelected(event) {
         if ('global' === this.configuration.promptOrder.strategy) {
             this.activeCharacter = { id: this.configuration.promptOrder.dummyId };
+            return false;
         } else if ('character' === this.configuration.promptOrder.strategy) {
             const characterDummy = { id: event.detail.id, group: event.detail.group };
             this.activeCharacter = characterDummy;
             const promptOrder = this.getPromptOrderForCharacter(characterDummy);
 
-            if (0 === promptOrder.length) this.addPromptOrderForCharacter(characterDummy, promptManagerDefaultPromptOrder);
+            if (0 === promptOrder.length) {
+                this.addPromptOrderForCharacter(characterDummy, promptManagerDefaultPromptOrder);
+                return true;
+            }
+            return false;
         } else {
             throw new Error('Prompt order strategy not supported.');
         }
@@ -1237,11 +1337,16 @@ class PromptManager {
     /**
      * Remove the prompt list for a specific character.
      * @param {object} character - The character whose prompt list will be removed.
-     * @returns {void}
+     * @returns {boolean} True if an entry was removed.
      */
     removePromptOrderForCharacter(character) {
+        if (!character) return false;
         const index = this.serviceSettings.prompt_order.findIndex(list => String(list.character_id) === String(character.id));
-        if (-1 !== index) this.serviceSettings.prompt_order.splice(index, 1);
+        if (-1 !== index) {
+            this.serviceSettings.prompt_order.splice(index, 1);
+            return true;
+        }
+        return false;
     }
 
     /**

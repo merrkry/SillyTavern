@@ -28,6 +28,28 @@ import { applyLocale, t } from '/scripts/i18n.js';
 
 const UPDATE_INTERVAL = 1000;
 const wrapper = new ModuleWorkerWrapper(moduleWorker);
+let moduleWorkerTimer: ReturnType<typeof setInterval> | null = null;
+
+function startModuleWorkerTimer() {
+    if (moduleWorkerTimer === null) {
+        moduleWorkerTimer = setInterval(wrapper.update.bind(wrapper), UPDATE_INTERVAL);
+    }
+}
+
+function stopModuleWorkerTimer() {
+    if (moduleWorkerTimer !== null) {
+        clearInterval(moduleWorkerTimer);
+        moduleWorkerTimer = null;
+    }
+}
+
+function syncModuleWorkerTimer() {
+    if (extension_settings.tts.enabled) {
+        startModuleWorkerTimer();
+    } else {
+        stopModuleWorkerTimer();
+    }
+}
 
 let voiceMapEntries = [];
 let voiceMap = {}; // {charName:voiceid, charName2:voiceid2}
@@ -182,6 +204,7 @@ async function onNarrateText(args, text) {
 
 async function moduleWorker() {
     if (!extension_settings.tts.enabled) {
+        stopModuleWorkerTimer();
         return;
     }
 
@@ -245,6 +268,7 @@ function processAndQueueTtsMessage(message, messageId = null, { manual = false }
 
     if (!extension_settings.tts.narrate_by_paragraphs) {
         ttsJobQueue.push(clone);
+        syncModuleWorkerTimer();
         return;
     }
 
@@ -263,6 +287,7 @@ function processAndQueueTtsMessage(message, messageId = null, { manual = false }
             }),
         );
     }
+    syncModuleWorkerTimer();
 }
 
 function debugTtsPlayback() {
@@ -875,6 +900,7 @@ function loadSettings() {
     $('#playback_rate_block').toggle(extension_settings.tts.currentProvider !== 'System');
 
     $('body').toggleClass('tts', extension_settings.tts.enabled);
+    syncModuleWorkerTimer();
 }
 
 const defaultSettings = {
@@ -920,6 +946,7 @@ function onEnableClick() {
     extension_settings.tts.enabled = $('#tts_enabled').is(
         ':checked',
     );
+    syncModuleWorkerTimer();
     updateUiAudioPlayState();
     saveSettingsDebounced();
     $('body').toggleClass('tts', extension_settings.tts.enabled);
@@ -1165,6 +1192,7 @@ async function onMessageEvent(messageId: number, lastCharIndex?: number) {
     if (extension_settings.tts.periodic_auto_generation && isStreamingEnabled()) {
         message.id = messageId;
         ttsJobQueue.push(message);
+        syncModuleWorkerTimer();
     } else {
         processAndQueueTtsMessage(message, messageId, { manual: false });
     }
@@ -1547,7 +1575,7 @@ export async function init() {
     loadSettings(); // Depends on Extension Controls and loadTtsProvider
     loadTtsProvider(extension_settings.tts.currentProvider); // No dependencies
     addAudioControl(); // Depends on Extension Controls
-    setInterval(wrapper.update.bind(wrapper), UPDATE_INTERVAL); // Init depends on all the things
+    syncModuleWorkerTimer(); // Init depends on all the things
     eventSource.on(event_types.MESSAGE_SWIPED, resetTtsPlayback);
     eventSource.on(event_types.CHAT_CHANGED, onChatChanged);
     eventSource.on(event_types.MESSAGE_DELETED, onMessageDeleted);

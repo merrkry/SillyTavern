@@ -6,6 +6,7 @@ import {
     Handlebars,
     SVGInject,
     Popper,
+    morphdom,
     initLibraryShims,
     default as libs,
     lodash,
@@ -185,7 +186,7 @@ import { markdownExclusionExt } from './scripts/showdown-exclusion.js';
 import { markdownUnderscoreExt } from './scripts/showdown-underscore.js';
 import { NOTE_MODULE_NAME, initAuthorsNote, metadata_keys, setFloatingPrompt, shouldWIAddPrompt } from './scripts/authors-note.js';
 import { registerPromptManagerMigration } from './scripts/PromptManager.js';
-import { getRegexedString, regex_placement } from './scripts/extensions/regex/engine.js';
+import { getRegexedString, getRegexScripts, regex_placement } from './scripts/extensions/regex/engine.js';
 import { initLogprobs, saveLogprobsForActiveMessage } from './scripts/logprobs.js';
 import { FILTER_STATES, FILTER_TYPES, FilterHelper, isFilterState } from './scripts/filters.js';
 import { initLocales, t } from './scripts/i18n.js';
@@ -245,6 +246,24 @@ import { addChatBackupsBrowser } from './scripts/chat-backups.js';
 import { onboardingExperimentalMacroEngine } from './scripts/macros/engine/MacroDiagnostics.js';
 import { compressRequest, setRequestCompressionConfig } from './scripts/request-compression.js';
 import { canJumpToSwipeForMessage, canOpenSwipePickerForMessage, initSwipePicker } from './scripts/swipe-picker.js';
+import {
+    buildFormatCacheKey,
+    computeRegexScriptsSignature,
+    formatCache,
+    getFormatCacheVersion,
+    getMessageDepth,
+    invalidateDepthIndex,
+    invalidateFormatCache,
+    MAX_CACHEABLE_MESSAGE_LENGTH,
+    serializeSanitizerOverrides,
+} from './core/format-cache.js';
+import {
+    ensureChatWindowLimit,
+    observeCodeBlockForHighlight,
+    resetTrackedLastMessage,
+    unobserveCodeBlocks,
+    updateLastMessageClass,
+} from './core/chat-window.js';
 
 // API OBJECT FOR EXTERNAL WIRING
 globalThis.SillyTavern = {
@@ -289,13 +308,13 @@ export {
 };
 
 /**
- * Wait for page to load before continuing the app initialization.
+ * Wait for DOM to be parsed before continuing the app initialization.
  */
 await new Promise<void>((resolve) => {
-    if (document.readyState === 'complete') {
+    if (document.readyState !== 'loading') {
         resolve();
     } else {
-        window.addEventListener('load', () => resolve());
+        document.addEventListener('DOMContentLoaded', () => resolve(), { once: true });
     }
 });
 
@@ -354,6 +373,18 @@ export const characterGroupOverlay = new BulkEditOverlay();
 export let mesForShowdownParse; //intended to be used as a context to compare showdown strings against
 /** @type {import('showdown').Converter} */
 export let converter;
+
+let markdownProcessorVersion = 0;
+let isStreamingIntermediateRender = false;
+let hasRegisteredFormatterHooks = false;
+
+const originalAddFormatterHook = MessageFormatter.addHook.bind(MessageFormatter);
+MessageFormatter.addHook = function (...args: Parameters<typeof MessageFormatter.addHook>) {
+    const result = originalAddFormatterHook(...args);
+    hasRegisteredFormatterHooks = true;
+    invalidateFormatCache();
+    return result;
+};
 
 // array for prompt token calculations
 
@@ -489,6 +520,9 @@ export function reloadMarkdownProcessor() {
     // Inject the dinkus extension after creating the converter
     // Maybe move this into power_user init?
     converter.addExtension(markdownExclusionExt(), 'exclusion');
+
+    markdownProcessorVersion++;
+    invalidateFormatCache();
 
     return converter;
 }
@@ -685,34 +719,59 @@ async function firstLoadInit() {
     addDOMPurifyHooks();
     reloadMarkdownProcessor();
     applyBrowserFixes();
-    await getClientVersion();
-    await initSecrets();
-    await readSecretState();
-    await initLocales();
+
+    eventSource.on(event_types.SETTINGS_LOADED, () => invalidateFormatCache());
+    eventSource.on(event_types.SETTINGS_UPDATED, () => invalidateFormatCache());
+    eventSource.on(event_types.EXTENSION_SETTINGS_LOADED, () => invalidateFormatCache());
+    eventSource.on(event_types.OAI_PRESET_CHANGED_AFTER, () => invalidateFormatCache());
+    eventSource.on(event_types.CHAT_CHANGED, () => invalidateDepthIndex());
+    eventSource.on(event_types.CHAT_LOADED, () => invalidateDepthIndex());
+    eventSource.on(event_types.MESSAGE_DELETED, () => invalidateDepthIndex());
+    eventSource.on(event_types.MESSAGE_EDITED, () => invalidateDepthIndex());
+    eventSource.on(event_types.MESSAGE_UPDATED, () => invalidateDepthIndex());
+
+    // Wave 1: independent pre-settings fetches (version, secrets, locales).
+    await Promise.all([
+        getClientVersion(),
+        initSecrets().then(() => readSecretState()),
+        initLocales(),
+    ]);
+
     initChatUtilities();
     initDefaultSlashCommands();
     initCloudProviders();
     initOpenAI();
     initNovelAISettings();
-    await initExtensions();
     initExtensionSlashCommands();
     ToolManager.initToolSlashCommands();
-    await initPresetManager();
-    await initSystemMessages();
+
+    // Wave 2: template/manager setup that depends on version + locales and must
+    // complete before getSettings() loads presets & activates extensions (which append to #extensionsMenu).
+    await Promise.all([
+        initExtensions(),
+        initPresetManager(),
+        initSystemMessages(),
+    ]);
+
     await getSettings(initLoaderHandle);
-    await checkOpenRouterAuth();
+
     initKeyboard();
     initDynamicStyles();
     initTags();
     initBookmarks();
-    await getUserAvatars(true, user_avatar);
-    await getCharacters();
-    await getBackgrounds();
-    await initTokenizers();
-    initBackgrounds();
+
+    // Wave 3: post-settings independent data fetches & async initializers in parallel.
+    await Promise.all([
+        checkOpenRouterAuth(),
+        getUserAvatars(true, user_avatar).then(() => initPersonas()),
+        getCharacters(),
+        getBackgrounds().then(() => initBackgrounds()),
+        initTokenizers(),
+        initSlashCommandAutoComplete(),
+        initScrapers(),
+    ]);
+
     initAuthorsNote();
-    await initPersonas();
-    await initSlashCommandAutoComplete();
     initMacroAutoComplete();
     initWorldInfo();
     initRossMods();
@@ -724,7 +783,6 @@ async function firstLoadInit() {
     initBulkEdit();
     initReasoning();
     initWelcomeScreen();
-    await initScrapers();
     initCustomSelectedSamplers();
     initDataMaid();
     initItemizedPrompts();
@@ -734,14 +792,7 @@ async function firstLoadInit() {
     doDailyExtensionUpdatesCheck();
     await eventSource.emit(event_types.APP_INITIALIZED);
     await initLoaderHandle.hide();
-    await fixViewport();
     await eventSource.emit(event_types.APP_READY);
-}
-
-async function fixViewport() {
-    document.body.style.position = 'absolute';
-    await delay(1);
-    document.body.style.position = '';
 }
 
 function initStandaloneMode() {
@@ -980,27 +1031,34 @@ export async function printCharacters(fullRefresh = false) {
         formatSizeChanger: renderPaginationDropdown(pageSize, sizeChangerOptions),
         showNavigator: true,
         callback: async function (/** @type {Entity[]} */ data) {
-            $(listId).empty();
+            const listElement = $(listId);
+            const fragment = document.createDocumentFragment();
+            const appendToFragment = (jq: JQuery<any>) => {
+                for (let idx = 0; idx < jq.length; idx++) {
+                    fragment.appendChild(jq[idx]);
+                }
+            };
+
             if (power_user.bogus_folders && isBogusFolderOpen()) {
-                $(listId).append(getBackBlock());
+                appendToFragment(getBackBlock());
             }
             if (!data.length) {
                 const emptyBlock = await getEmptyBlock();
-                $(listId).append(emptyBlock);
+                appendToFragment(emptyBlock);
             }
             let displayCount = 0;
             for (const i of data) {
                 switch (i.type) {
                     case 'character':
-                        $(listId).append(getCharacterBlock(i.item, i.id));
+                        appendToFragment(getCharacterBlock(i.item, i.id));
                         displayCount++;
                         break;
                     case 'group':
-                        $(listId).append(getGroupBlock(i.item));
+                        appendToFragment(getGroupBlock(i.item));
                         displayCount++;
                         break;
                     case 'tag':
-                        $(listId).append(getTagBlock(i.item, i.entities, i.hidden, i.isUseless));
+                        appendToFragment(getTagBlock(i.item, i.entities, i.hidden, i.isUseless));
                         break;
                 }
             }
@@ -1008,7 +1066,12 @@ export async function printCharacters(fullRefresh = false) {
             const hidden = (characters.length + groups.length) - displayCount;
             if (hidden > 0 && entitiesFilter.hasAnyFilter()) {
                 const hiddenBlock = await getHiddenBlock(hidden);
-                $(listId).append(hiddenBlock);
+                appendToFragment(hiddenBlock);
+            }
+
+            listElement.empty();
+            if (listElement[0]) {
+                listElement[0].appendChild(fragment);
             }
             localizePagination($('#rm_print_characters_pagination'));
 
@@ -1454,11 +1517,14 @@ export async function printMessages() {
  * @param {Boolean} [options.fade=true] When false, the swipe chevrons will not fade in.
  */
 export async function redisplayChat({ targetChat = chat, startIndex = 0, fade = true } = {}) {
+    invalidateDepthIndex();
     const messageElements = chatElement.find('.mes');
     messageElements.removeClass('last_mes');
 
     //Remove messages after index.
-    messageElements.filter(`.mes[mesid="${startIndex}"]`).nextAll('.mes').addBack().remove();
+    const removedElements = messageElements.filter(`.mes[mesid="${startIndex}"]`).nextAll('.mes').addBack();
+    removedElements.each((_, el) => unobserveCodeBlocks(el));
+    removedElements.remove();
 
     const t1 = performance.now();
 
@@ -1473,12 +1539,18 @@ export async function redisplayChat({ targetChat = chat, startIndex = 0, fade = 
         });
 
         //The last_mes has been removed, add it to the new last message.
-        newMessageElements.at(-1).classList.add('last_mes');
+        const lastNewEl = newMessageElements.at(-1);
+        if (lastNewEl) {
+            lastNewEl.classList.add('last_mes');
+            resetTrackedLastMessage(lastNewEl);
+        }
 
         //Append to chat in one DOM update.
         chatElement.append(newMessageElements);
 
         applyCharacterTagsToMessageDivs({ mesIds: lodash.range(startIndex, targetChat.length, 1) });
+    } else {
+        updateLastMessageClass(chatElement[0]);
     }
 
     refreshSwipeButtons(false, fade);
@@ -1549,6 +1621,9 @@ export async function clearChat({ clearData = false } = {}) {
         $('#dialogue_del_mes_cancel').trigger('click');
     }
     //This will also remove non '.mes' elements, e.g. '<div id="show_more_messages">Show more messages</div>'.
+    unobserveCodeBlocks(chatElement[0]);
+    resetTrackedLastMessage(null);
+    invalidateDepthIndex();
     chatElement.children().remove();
     if ($('.zoomed_avatar[forChar]').length) {
         console.debug('saw avatars to remove');
@@ -1564,7 +1639,11 @@ export async function clearChat({ clearData = false } = {}) {
 export async function deleteLastMessage() {
     deleteItemizedPromptForMessage(chat.length - 1);
     chat.length = chat.length - 1;
-    chatElement.children('.mes').last().remove();
+    const lastMes = chatElement.children('.mes').last();
+    unobserveCodeBlocks(lastMes[0]);
+    lastMes.remove();
+    invalidateDepthIndex();
+    updateLastMessageClass(chatElement[0]);
     await eventSource.emit(event_types.MESSAGE_DELETED, chat.length);
 }
 
@@ -1786,29 +1865,76 @@ export function messageFormatting(mes, ch_name, isSystem, isUser, messageId, san
         mes = mes.slice(replacedPromptBias.length);
     }
 
+    let regexPlacement = regex_placement.AI_OUTPUT;
+    let depth: number | undefined = undefined;
     if (!isSystem) {
-        function getRegexPlacement() {
-            try {
-                if (isReasoning) {
-                    return regex_placement.REASONING;
-                }
-                if (isUser) {
-                    return regex_placement.USER_INPUT;
-                } else if (chat[messageId]?.extra?.type === 'narrator') {
-                    return regex_placement.SLASH_COMMAND;
-                } else {
-                    return regex_placement.AI_OUTPUT;
-                }
-            } catch {
-                return regex_placement.AI_OUTPUT;
+        try {
+            if (isReasoning) {
+                regexPlacement = regex_placement.REASONING;
+            } else if (isUser) {
+                regexPlacement = regex_placement.USER_INPUT;
+            } else if (chat[messageId]?.extra?.type === 'narrator') {
+                regexPlacement = regex_placement.SLASH_COMMAND;
+            } else {
+                regexPlacement = regex_placement.AI_OUTPUT;
             }
+        } catch {
+            regexPlacement = regex_placement.AI_OUTPUT;
         }
 
-        const regexPlacement = getRegexPlacement();
-        const usableMessages = chat.map((x, index) => ({ message: x, index: index })).filter(x => !x.message.is_system);
-        const indexOf = usableMessages.findIndex(x => x.index === Number(messageId));
-        const depth = messageId >= 0 && indexOf !== -1 ? (usableMessages.length - indexOf - 1) : undefined;
+        depth = getMessageDepth(chat, messageId);
+    }
 
+    let cacheKey: string | null = null;
+    if (!hasRegisteredFormatterHooks && !isStreamingIntermediateRender && mes.length <= MAX_CACHEABLE_MESSAGE_LENGTH) {
+        const sanitizerKey = serializeSanitizerOverrides(sanitizerOverrides as Record<string, unknown>);
+        if (sanitizerKey !== null) {
+            const regexDisabled = Boolean(extension_settings?.disabledExtensions?.includes('regex'));
+            const regexSig = isSystem
+                ? { cacheable: true, signature: '', usesNames: false }
+                : computeRegexScriptsSignature(
+                    regexDisabled ? null : getRegexScripts({ allowedOnly: true }),
+                    regexPlacement,
+                    depth,
+                    regexDisabled,
+                );
+
+            if (regexSig.cacheable) {
+                const rawEscapeStrings = power_user.markdown_escape_strings || '';
+                const resolvedEscapeStrings = rawEscapeStrings.includes('{{')
+                    ? substituteParams(rawEscapeStrings)
+                    : rawEscapeStrings;
+                cacheKey = buildFormatCacheKey({
+                    mes,
+                    characterName: String(ch_name ?? ''),
+                    isSystem: Boolean(isSystem),
+                    isUser: Boolean(isUser),
+                    isReasoning: Boolean(isReasoning),
+                    regexPlacement,
+                    sanitizerKey,
+                    markdownProcessorVersion,
+                    formatCacheVersion: getFormatCacheVersion(),
+                    autoFixMarkdown: Boolean(power_user.auto_fix_generated_markdown),
+                    encodeTags: Boolean(power_user.encode_tags),
+                    allowName2Display: Boolean(power_user.allow_name2_display),
+                    reasoningPrefix: power_user.reasoning?.prefix ?? '',
+                    reasoningSuffix: power_user.reasoning?.suffix ?? '',
+                    markdownEscapeStrings: resolvedEscapeStrings,
+                    externalMediaAllowed: isExternalMediaAllowed(),
+                    regexSignature: regexSig.signature,
+                    name1: regexSig.usesNames ? String(name1 ?? '') : '',
+                    name2: regexSig.usesNames ? String(name2 ?? '') : '',
+                });
+
+                const cached = formatCache.get(cacheKey);
+                if (cached !== undefined) {
+                    return cached;
+                }
+            }
+        }
+    }
+
+    if (!isSystem) {
         mes = MessageFormatter.runStage(MessageFormatter.stage.BEFORE_REGEX, mes,
             { ch_name, isSystem, isUser, messageId, isReasoning },
         );
@@ -1923,6 +2049,10 @@ export function messageFormatting(mes, ch_name, isSystem, isUser, messageId, san
     mes = encodeStyleTags(mes);
     mes = DOMPurify.sanitize(mes, config);
     mes = decodeStyleTags(mes, { prefix: '.mes_text ' });
+
+    if (cacheKey !== null) {
+        formatCache.set(cacheKey, mes);
+    }
 
     return mes;
 }
@@ -2436,16 +2566,23 @@ export function appendMediaToMessage(mes, messageElement, scrollBehavior = SCROL
 export function addCopyToCodeBlocks(messageElement) {
     const codeBlocks = $(messageElement).find('pre code');
     for (let i = 0; i < codeBlocks.length; i++) {
-        hljs.highlightElement(codeBlocks.get(i));
+        const codeBlock = codeBlocks.get(i);
+        if (!codeBlock) {
+            continue;
+        }
+        observeCodeBlockForHighlight(codeBlock);
+        if (codeBlock.querySelector(':scope > .code-copy')) {
+            continue;
+        }
         const copyButton = document.createElement('i');
         copyButton.classList.add('fa-solid', 'fa-copy', 'code-copy', 'interactable');
         copyButton.title = 'Copy code';
-        codeBlocks.get(i).appendChild(copyButton);
+        codeBlock.appendChild(copyButton);
         copyButton.addEventListener('click', function (e) {
             e.stopPropagation();
         });
         copyButton.addEventListener('pointerup', async function () {
-            const text = codeBlocks.get(i).textContent;
+            const text = codeBlock.textContent;
             await copyText(text);
             toastr.info(t`Copied!`, '', { timeOut: 2000 });
         });
@@ -2535,6 +2672,7 @@ export function addOneMessage(mes, { type = undefined, insertAfter = null, scrol
         messageElement = chatElement.find(`[mesid="${messageId}"]`);
         updateMessageElement(mes, { messageId, messageElement, adjustMediaScroll: scroll ? SCROLL_BEHAVIOR.ADJUST : SCROLL_BEHAVIOR.NONE });
     } else {
+        invalidateDepthIndex();
         messageElement = updateMessageElement(mes, { messageId, adjustMediaScroll: scroll ? SCROLL_BEHAVIOR.ADJUST : SCROLL_BEHAVIOR.NONE });
         if (typeof insertAfter === 'number' && insertAfter >= 0) {
             const target = chatElement.find(`.mes[mesid="${insertAfter}"]`);
@@ -2544,13 +2682,14 @@ export function addOneMessage(mes, { type = undefined, insertAfter = null, scrol
             $(messageElement).insertBefore(target);
         } else {
             chatElement.append(messageElement);
+            if (power_user.chat_truncation > 0) {
+                ensureChatWindowLimit(chatElement[0], power_user.chat_truncation, chat.length);
+            }
         }
     }
 
-
-    //last_mes should always be updated.
-    chatElement.find('.mes').removeClass('last_mes');
-    chatElement.find('.mes').last().addClass('last_mes');
+    // last_mes should always be updated in O(1).
+    updateLastMessageClass(chatElement[0]);
 
     if (showSwipes) refreshSwipeButtons();
     // Don't scroll if not inserting last
@@ -3238,17 +3377,32 @@ export async function getExtensionPromptByName(moduleName) {
 }
 
 /**
- * Gets the maximum depth of extension prompts.
- * @returns {number} Maximum depth of extension prompts
+ * Returns the sorted unique numeric depths of active IN_CHAT extension prompts.
+ * @returns {number[]} Sorted unique depths (0 <= depth <= MAX_INJECTION_DEPTH)
  */
-export function getExtensionPromptMaxDepth() {
-    return MAX_INJECTION_DEPTH;
-    /*
-    const prompts = Object.values(extension_prompts);
-    const maxDepth = Math.max(...prompts.map(x => x.depth ?? 0));
-    // Clamp to 1 <= depth <= MAX_INJECTION_DEPTH
-    return Math.max(Math.min(maxDepth, MAX_INJECTION_DEPTH), 1);
-    */
+export function getActiveExtensionPromptDepths(): number[] {
+    const depths = new Set<number>();
+    for (const prompt of Object.values(extension_prompts)) {
+        if (!prompt || prompt.position != extension_prompt_types.IN_CHAT || !prompt.value) {
+            continue;
+        }
+        const depth = Number(prompt.depth ?? 0);
+        if (!Number.isFinite(depth) || depth < 0) {
+            continue;
+        }
+        depths.add(Math.min(Math.floor(depth), MAX_INJECTION_DEPTH));
+    }
+    return Array.from(depths).sort((a, b) => a - b);
+}
+
+/**
+ * Gets the maximum depth of active IN_CHAT extension prompts.
+ * Returns -1 when no active IN_CHAT extension prompts exist.
+ * @returns {number} Maximum depth of extension prompts (capped at MAX_INJECTION_DEPTH), or -1 if none
+ */
+export function getExtensionPromptMaxDepth(): number {
+    const depths = getActiveExtensionPromptDepths();
+    return depths.length > 0 ? depths[depths.length - 1] : -1;
 }
 
 /**
@@ -3540,6 +3694,10 @@ class StreamingProcessor {
     images: string[];
     reasoningSignature: string | null;
     stoppingStrings: string[];
+    #pendingStreamFrame: number | null = null;
+    #pendingStreamPayload: { messageId: number; text: string } | null = null;
+    #inFlightRender: Promise<void> | null = null;
+    #renderSequence = 0;
 
     /**
      * Creates a new streaming processor.
@@ -3643,7 +3801,78 @@ class StreamingProcessor {
         return messageId;
     }
 
+    #cancelPendingStreamFrame() {
+        if (this.#pendingStreamFrame !== null && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(this.#pendingStreamFrame);
+        }
+        this.#pendingStreamFrame = null;
+        this.#pendingStreamPayload = null;
+    }
+
+    #scheduleStreamingFrame() {
+        if (this.#pendingStreamFrame !== null) {
+            return;
+        }
+        this.#pendingStreamFrame = requestAnimationFrame(() => {
+            this.#pendingStreamFrame = null;
+            const payload = this.#pendingStreamPayload;
+            this.#pendingStreamPayload = null;
+            if (!payload || this.isStopped || this.isFinished) {
+                return;
+            }
+            if (this.#inFlightRender) {
+                // Re-queue latest payload if the previous frame's async work is still in flight.
+                this.#pendingStreamPayload = payload;
+                this.#scheduleStreamingFrame();
+                return;
+            }
+            const seq = ++this.#renderSequence;
+            const renderPromise = this.#renderStreamingProgress(payload.messageId, payload.text, false, seq)
+                .catch((err) => {
+                    console.error('Streaming render frame failed:', err);
+                })
+                .finally(() => {
+                    if (this.#inFlightRender === renderPromise) {
+                        this.#inFlightRender = null;
+                    }
+                    if (this.#pendingStreamPayload && !this.isStopped && !this.isFinished) {
+                        this.#scheduleStreamingFrame();
+                    }
+                });
+            this.#inFlightRender = renderPromise;
+        });
+    }
+
     async onProgressStreaming(messageId, text, isFinal = false) {
+        if (!isFinal && typeof requestAnimationFrame === 'function') {
+            this.#pendingStreamPayload = { messageId, text };
+            this.#scheduleStreamingFrame();
+            return;
+        }
+
+        this.#cancelPendingStreamFrame();
+        const seq = ++this.#renderSequence;
+
+        if (this.#inFlightRender) {
+            await this.#inFlightRender;
+        }
+
+        const renderPromise = this.#renderStreamingProgress(messageId, text, isFinal, seq);
+        this.#inFlightRender = renderPromise;
+        try {
+            await renderPromise;
+        } finally {
+            if (this.#inFlightRender === renderPromise) {
+                this.#inFlightRender = null;
+            }
+        }
+    }
+
+    async #renderStreamingProgress(messageId, text, isFinal, seq) {
+        if (!isFinal && (seq !== this.#renderSequence || this.isStopped || this.isFinished)) {
+            return;
+        }
+
         const isImpersonate = this.type == 'impersonate';
         const isContinue = this.type == 'continue';
 
@@ -3679,8 +3908,14 @@ class StreamingProcessor {
             this.sendTextarea.value = processedText;
             this.sendTextarea.dispatchEvent(new Event('input', { bubbles: true }));
         } else {
+            if (!chat[messageId]) {
+                return;
+            }
             const mesChanged = chat[messageId].mes !== processedText;
             await this.#checkDomElements(messageId);
+            if (!isFinal && (seq !== this.#renderSequence || this.isStopped || this.isFinished)) {
+                return;
+            }
             this.#updateMessageBlockVisibility();
             const currentTime = new Date();
             chat[messageId].mes = processedText;
@@ -3693,6 +3928,9 @@ class StreamingProcessor {
 
             // Update reasoning
             await this.reasoningHandler.process(messageId, mesChanged, this.promptReasoning);
+            if (!isFinal && (seq !== this.#renderSequence || this.isStopped || this.isFinished)) {
+                return;
+            }
             processedText = chat[messageId].mes;
 
             // Token count update.
@@ -3711,24 +3949,38 @@ class StreamingProcessor {
                     'send_date': chat[messageId].send_date,
                     'gen_started': chat[messageId].gen_started,
                     'gen_finished': chat[messageId].gen_finished,
-                    'extra': structuredClone(chat[messageId].extra),
+                    'extra': isFinal ? structuredClone(chat[messageId].extra) : { ...chat[messageId].extra },
                 };
             }
 
-            const formattedText = messageFormatting(
-                processedText,
-                chat[messageId].name,
-                chat[messageId].is_system,
-                chat[messageId].is_user,
-                messageId,
-                {},
-                false,
-            );
+            let formattedText: string;
+            const prevStreamingRender = isStreamingIntermediateRender;
+            isStreamingIntermediateRender = !isFinal;
+            try {
+                formattedText = messageFormatting(
+                    processedText,
+                    chat[messageId].name,
+                    chat[messageId].is_system,
+                    chat[messageId].is_user,
+                    messageId,
+                    {},
+                    false,
+                );
+            } finally {
+                isStreamingIntermediateRender = prevStreamingRender;
+            }
+
             if (this.messageTextDom instanceof HTMLElement) {
                 if (power_user.stream_fade_in) {
                     applyStreamFadeIn(this.messageTextDom, formattedText);
                 } else {
-                    this.messageTextDom.innerHTML = formattedText;
+                    try {
+                        const targetElement = this.messageTextDom.cloneNode(false) as HTMLElement;
+                        targetElement.innerHTML = formattedText;
+                        morphdom(this.messageTextDom, targetElement, { childrenOnly: true });
+                    } catch {
+                        this.messageTextDom.innerHTML = formattedText;
+                    }
                 }
             }
 
@@ -3738,7 +3990,7 @@ class StreamingProcessor {
                 this.messageTimerDom.title = timePassed.timerTitle;
             }
 
-            this.setFirstSwipe(messageId);
+            this.setFirstSwipe(messageId, isFinal);
         }
 
         if (!scrollLock) {
@@ -3821,6 +4073,8 @@ class StreamingProcessor {
     }
 
     onErrorStreaming() {
+        this.#cancelPendingStreamFrame();
+        this.#renderSequence++;
         this.abortController.abort();
         this.isStopped = true;
 
@@ -3833,7 +4087,7 @@ class StreamingProcessor {
         }
     }
 
-    setFirstSwipe(messageId) {
+    setFirstSwipe(messageId, isFinal = true) {
         if (this.type !== 'swipe' && this.type !== 'impersonate') {
             if (Array.isArray(chat[messageId].swipes) && chat[messageId].swipes.length === 1 && chat[messageId].swipe_id === 0) {
                 chat[messageId].swipes[0] = chat[messageId].mes;
@@ -3841,13 +4095,15 @@ class StreamingProcessor {
                     'send_date': chat[messageId].send_date,
                     'gen_started': chat[messageId].gen_started,
                     'gen_finished': chat[messageId].gen_finished,
-                    'extra': structuredClone(chat[messageId].extra),
+                    'extra': isFinal ? structuredClone(chat[messageId].extra) : { ...chat[messageId].extra },
                 };
             }
         }
     }
 
     onStopStreaming() {
+        this.#cancelPendingStreamFrame();
+        this.#renderSequence++;
         this.abortController.abort();
         this.isFinished = true;
     }
@@ -5423,18 +5679,19 @@ async function doChatInject(messages, isContinue) {
     let totalInsertedMessages = 0;
     messages.reverse();
 
-    const maxDepth = getExtensionPromptMaxDepth();
-    for (let i = 0; i <= maxDepth; i++) {
+    const roles = [extension_prompt_roles.SYSTEM, extension_prompt_roles.USER, extension_prompt_roles.ASSISTANT];
+    const names = {
+        [extension_prompt_roles.SYSTEM]: '',
+        [extension_prompt_roles.USER]: name1,
+        [extension_prompt_roles.ASSISTANT]: name2,
+    };
+    const separator = '\n';
+    const wrap = false;
+
+    const activeDepths = getActiveExtensionPromptDepths();
+    for (const i of activeDepths) {
         // Order of priority (most important go lower)
-        const roles = [extension_prompt_roles.SYSTEM, extension_prompt_roles.USER, extension_prompt_roles.ASSISTANT];
-        const names = {
-            [extension_prompt_roles.SYSTEM]: '',
-            [extension_prompt_roles.USER]: name1,
-            [extension_prompt_roles.ASSISTANT]: name2,
-        };
         const roleMessages = [];
-        const separator = '\n';
-        const wrap = false;
 
         for (const role of roles) {
             const extensionPrompt = String(await getExtensionPrompt(extension_prompt_types.IN_CHAT, i, separator, role, wrap)).trimStart();
@@ -7264,15 +7521,19 @@ export function getThumbnailUrl(type, file, t = false) {
 }
 
 export function buildAvatarList(block, entities, { templateId = 'inline_avatar_template', empty = true, interactable = false, highlightFavs = true } = {}) {
+    const $block = $(block);
     if (empty) {
-        block.empty();
+        $block.empty();
     }
+
+    const baseTemplate = $(`#${templateId} .avatar`);
+    const fragment = document.createDocumentFragment();
 
     for (const entity of entities) {
         const id = entity.id;
 
         // Populate the template
-        const avatarTemplate = $(`#${templateId} .avatar`).clone();
+        const avatarTemplate = baseTemplate.clone();
 
         let this_avatar = default_avatar;
         if (entity.item.avatar !== undefined && entity.item.avatar != 'none') {
@@ -7309,8 +7570,12 @@ export function buildAvatarList(block, entities, { templateId = 'inline_avatar_t
             avatarTemplate.toggleClass('group_select', entity.type === 'group');
         }
 
-        block.append(avatarTemplate);
+        for (let idx = 0; idx < avatarTemplate.length; idx++) {
+            fragment.appendChild(avatarTemplate[idx]);
+        }
     }
+
+    $block.append(fragment);
 }
 
 /**
@@ -7692,7 +7957,7 @@ export async function getSettings(initLoaderHandle = null) {
         if (data.enable_extensions) {
             const enableAutoUpdate = Boolean(data.enable_extensions_auto_update);
             const isVersionChanged = settings.currentVersion !== currentVersion;
-            await loadExtensionSettings(settings, isVersionChanged, enableAutoUpdate);
+            await loadExtensionSettings(settings, isVersionChanged, enableAutoUpdate, data);
             await eventSource.emit(event_types.EXTENSION_SETTINGS_LOADED);
         } else {
             Object.assign(extension_settings, (settings.extension_settings ?? {}));
@@ -8263,13 +8528,17 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
         }
 
         const filteredData = await response.json();
-        $('#select_chat_div').empty();
+        const selectChatDiv = $('#select_chat_div');
+        const baseTemplate = $('#past_chat_template .select_chat_block_wrapper');
+        const highlightSet = Array.isArray(highlightNames) && highlightNames.length > 0 ? new Set(highlightNames) : null;
+        const highlightedTemplates: JQuery<HTMLElement>[] = [];
+        const fragment = document.createDocumentFragment();
 
         filteredData.sort((a, b) => sortMoments(timestampToMoment(a.last_mes), timestampToMoment(b.last_mes)));
 
         for (const chat of filteredData) {
             const isSelected = currentChat === chat.file_name;
-            const template = $('#past_chat_template .select_chat_block_wrapper').clone();
+            const template = baseTemplate.clone();
             template.find('.select_chat_block').attr('file_name', chat.file_name);
             template.find('.avatar img').attr('src', avatarImg);
             template.find('.select_chat_block_filename').text(chat.file_name);
@@ -8283,12 +8552,37 @@ async function displayChats(searchQuery, currentChat, displayName, avatarImg, se
                 template.find('.select_chat_block').attr('highlight', String(true));
             }
 
-            $('#select_chat_div').append(template);
+            for (let idx = 0; idx < template.length; idx++) {
+                fragment.appendChild(template[idx]);
+            }
 
-            if (Array.isArray(highlightNames) && highlightNames.includes(chat.file_name)) {
-                const templateOffset = template.offset().top - template.parent().offset().top;
-                $('#select_chat_div').scrollTop(templateOffset);
+            if (highlightSet?.has(chat.file_name)) {
+                highlightedTemplates.push(template);
+            }
+        }
+
+        selectChatDiv.empty();
+        if (selectChatDiv[0]) {
+            selectChatDiv[0].appendChild(fragment);
+        }
+
+        if (highlightedTemplates.length > 0) {
+            const lastHighlighted = highlightedTemplates[highlightedTemplates.length - 1];
+            for (const template of highlightedTemplates) {
                 flashHighlight(template, debounce_timeout.extended);
+            }
+            const containerEl = selectChatDiv[0];
+            const targetEl = lastHighlighted[0];
+            if (containerEl && targetEl) {
+                const scrollToTarget = () => {
+                    const offsetTop = targetEl.getBoundingClientRect().top - containerEl.getBoundingClientRect().top + containerEl.scrollTop;
+                    containerEl.scrollTop = offsetTop;
+                };
+                if (typeof requestAnimationFrame === 'function') {
+                    requestAnimationFrame(scrollToTarget);
+                } else {
+                    scrollToTarget();
+                }
             }
         }
     } catch (error) {
@@ -8927,6 +9221,7 @@ export function getOverswipeBehavior(messageId, message = undefined) {
  * @returns
  */
 export function refreshSwipeButtons(updateCounters = false, fade = true) {
+    invalidateDepthIndex();
     //Never show swipe buttons on an empty chat.
     if (chat?.length === 0) return false;
 
@@ -9151,8 +9446,7 @@ export function updateViewMessageIds(startIndex = null) {
         $(element).find('.mesIDDisplay').text(`#${minId + index}`);
     });
 
-    chatElement.find('.mes').removeClass('last_mes');
-    chatElement.find('.mes').last().addClass('last_mes');
+    updateLastMessageClass(chatElement[0]);
 
     updateEditArrowClasses();
 }

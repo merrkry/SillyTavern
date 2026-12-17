@@ -548,6 +548,30 @@ async function getManifests(names: string[]): Promise<Record<string, ExtensionMa
 }
 
 /**
+ * Cached quick reply presets from the initial `/api/settings/get` payload so
+ * the Quick Replies extension can avoid issuing a second full settings fetch on boot.
+ */
+let initialQuickReplyPresets: any[] | null = null;
+
+/**
+ * Stores quick reply presets from the initial settings response for one-time consumption.
+ * @param {any[] | null | undefined} presets Quick reply presets array
+ */
+export function setInitialQuickReplyPresets(presets: any[] | null | undefined): void {
+    initialQuickReplyPresets = Array.isArray(presets) ? presets : null;
+}
+
+/**
+ * Returns and clears cached quick reply presets from the initial settings load, if present.
+ * @returns {any[] | null} Cached quick reply presets array, or null if unavailable
+ */
+export function consumeInitialQuickReplyPresets(): any[] | null {
+    const presets = initialQuickReplyPresets;
+    initialQuickReplyPresets = null;
+    return presets;
+}
+
+/**
  * Tries to activate all available extensions that are not already active.
  * @returns {Promise<void>}
  */
@@ -556,11 +580,14 @@ async function activateExtensions() {
     const clientVersion = CLIENT_VERSION.split(':')[1];
     const extensions = Object.entries(manifests).sort((a, b) => sortManifestsByOrder(a[1], b[1]));
     const extensionNames = extensions.map(x => x[0]);
-    const promises = [];
+    const eligibleExtensions: Array<{
+        name: string;
+        manifest: ExtensionManifest;
+        displayName: string;
+        dependencies: string[];
+    }> = [];
 
-    for (let entry of extensions) {
-        const name = entry[0];
-        const manifest = entry[1];
+    for (const [name, manifest] of extensions) {
         const extrasRequirements = manifest.requires;
         const extensionDependencies = manifest.dependencies;
         const minClientVersion = manifest.minimum_client_version;
@@ -612,24 +639,12 @@ async function activateExtensions() {
         const isDisabled = extension_settings.disabledExtensions.includes(name);
 
         if (meetsModuleRequirements && meetsExtensionDeps && meetsClientMinimumVersion && !isDisabled) {
-            try {
-                console.debug('Activating extension', name);
-                const promise = addExtensionLocale(name, manifest).finally(() =>
-                    Promise.all([addExtensionScript(name, manifest), addExtensionStyle(name, manifest)]),
-                );
-                await promise
-                    .then(() => {
-                        activeExtensions.add(name);
-                        return callExtensionHook(name, 'activate');
-                    })
-                    .catch(err => {
-                        console.log('Could not activate extension', name, err);
-                        extensionLoadErrors.add(t`Extension "${displayName}" failed to load: ${err}`);
-                    });
-                promises.push(promise);
-            } catch (error) {
-                console.error('Could not activate extension', name, error);
-            }
+            eligibleExtensions.push({
+                name,
+                manifest,
+                displayName,
+                dependencies: Array.isArray(extensionDependencies) ? extensionDependencies : [],
+            });
         } else if (!meetsModuleRequirements && !isDisabled) {
             console.warn(t`Extension "${name}" did not load. Missing required Extras module(s): "${missingModules.join(', ')}"`);
             extensionLoadErrors.add(t`Extension "${displayName}" did not load. Missing required Extras module(s): "${missingModules.join(', ')}"`);
@@ -647,13 +662,67 @@ async function activateExtensions() {
         }
     }
 
+    const eligibleByName = new Map(eligibleExtensions.map(entry => [entry.name, entry]));
+    const activationPromises = new Map<string, Promise<void>>();
+    const resolving = new Set<string>();
+
+    const activateOne = (entry: (typeof eligibleExtensions)[number]): Promise<void> => {
+        const existing = activationPromises.get(entry.name);
+        if (existing) {
+            return existing;
+        }
+
+        const { name, manifest, displayName, dependencies } = entry;
+        resolving.add(name);
+
+        const depPromises = dependencies
+            .filter(dep => dep !== name && !resolving.has(dep))
+            .map(dep => {
+                const depEntry = eligibleByName.get(dep);
+                return depEntry ? activateOne(depEntry) : undefined;
+            })
+            .filter((p): p is Promise<void> => Boolean(p));
+
+        let promise: Promise<void>;
+        try {
+            console.debug('Activating extension', name);
+            const stylePromise = addExtensionStyle(name, manifest);
+            const localePromise = addExtensionLocale(name, manifest);
+            const scriptPromise = (depPromises.length > 0
+                ? Promise.all([Promise.allSettled(depPromises), localePromise])
+                : localePromise
+            ).then(() => addExtensionScript(name, manifest));
+
+            promise = Promise.all([scriptPromise, stylePromise])
+                .then(() => {
+                    activeExtensions.add(name);
+                    return callExtensionHook(name, 'activate');
+                })
+                .catch(err => {
+                    console.log('Could not activate extension', name, err);
+                    extensionLoadErrors.add(t`Extension "${displayName}" failed to load: ${err}`);
+                });
+        } catch (error) {
+            console.error('Could not activate extension', name, error);
+            promise = Promise.resolve();
+        }
+
+        resolving.delete(name);
+        activationPromises.set(name, promise);
+        return promise;
+    };
+
+    const promises = eligibleExtensions.map(entry => activateOne(entry));
+
     await Promise.allSettled(promises);
     $('#extensions_details').toggleClass('warning', extensionLoadErrors.size > 0);
 }
 
 async function addExtensionsButtonAndMenu() {
-    const buttonHTML = await renderTemplateAsync('wandButton');
-    const extensionsMenuHTML = await renderTemplateAsync('wandMenu');
+    const [buttonHTML, extensionsMenuHTML] = await Promise.all([
+        renderTemplateAsync('wandButton'),
+        renderTemplateAsync('wandMenu'),
+    ]);
 
     $(document.body).append(extensionsMenuHTML);
     $('#leftSendForm').append(buttonHTML);
@@ -725,6 +794,8 @@ function addExtensionStyle(name: string, manifest: ExtensionManifest): Promise<v
                 reject(e);
             };
             document.head.appendChild(link);
+        } else {
+            resolve();
         }
     });
 }
@@ -761,6 +832,8 @@ function addExtensionScript(name: string, manifest: ExtensionManifest): Promise<
                 }
             };
             document.body.appendChild(script);
+        } else {
+            resolve();
         }
     });
 }
@@ -1679,10 +1752,17 @@ export async function installExtension(url, global, branch = '') {
  * @param {object} settings App Settings
  * @param {boolean} versionChanged Is this a version change?
  * @param {boolean} enableAutoUpdate Enable auto-update
+ * @param {{ quickReplyPresets?: any[] } | null} [initialData=null] Optional raw response payload from `/api/settings/get`
  */
-export async function loadExtensionSettings(settings, versionChanged, enableAutoUpdate) {
+export async function loadExtensionSettings(settings, versionChanged, enableAutoUpdate, initialData: { quickReplyPresets?: any[] } | null = null) {
     if (settings.extension_settings) {
         Object.assign(extension_settings, settings.extension_settings);
+    }
+
+    if (Array.isArray(initialData?.quickReplyPresets)) {
+        setInitialQuickReplyPresets(initialData.quickReplyPresets);
+    } else if (Array.isArray(settings?.quickReplyPresets)) {
+        setInitialQuickReplyPresets(settings.quickReplyPresets);
     }
 
     $('#extensions_notify_updates').prop('checked', extension_settings.notifyUpdates);

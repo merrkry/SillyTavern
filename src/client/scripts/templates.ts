@@ -1,18 +1,25 @@
 import { DOMPurify, Handlebars } from '../lib.js';
 import { applyLocale } from './i18n.js';
 
+type CompiledTemplate = ReturnType<typeof Handlebars.compile>;
+const localizeHtml = applyLocale as unknown as (html: string) => string;
+
 /**
- * @type {Map<string, function>}
- * @description Cache for Handlebars templates.
+ * Cache for compiled Handlebars template functions keyed by template path.
  */
-const TEMPLATE_CACHE = new Map();
+const TEMPLATE_CACHE = new Map<string, CompiledTemplate>();
+
+/**
+ * In-flight template fetches keyed by template path to deduplicate concurrent requests.
+ */
+const PENDING_TEMPLATES = new Map<string, Promise<CompiledTemplate>>();
 
 /**
  * Loads a URL content using XMLHttpRequest synchronously.
  * @param {string} url URL to load synchronously
  * @returns {string} Response text
  */
-function getUrlSync(url) {
+function getUrlSync(url: string): string {
     console.debug('Loading URL synchronously', url);
     const request = new XMLHttpRequest();
     request.open('GET', url, false); // `false` makes the request synchronous
@@ -26,26 +33,62 @@ function getUrlSync(url) {
 }
 
 /**
- * Loads a URL content using XMLHttpRequest asynchronously.
+ * Loads a URL content asynchronously.
  * @param {string} url URL to load asynchronously
  * @returns {Promise<string>} Response text
  */
-function getUrlAsync(url) {
-    return new Promise((resolve, reject) => {
-        const request = new XMLHttpRequest();
-        request.open('GET', url, true);
-        request.onload = () => {
-            if (request.status >= 200 && request.status < 300) {
-                resolve(request.responseText);
-            } else {
-                reject(new Error(`Error loading ${url}: ${request.status} ${request.statusText}`));
-            }
-        };
-        request.onerror = () => {
-            reject(new Error(`Error loading ${url}: ${request.status} ${request.statusText}`));
-        };
-        request.send();
-    });
+async function getUrlAsync(url: string): Promise<string> {
+    const response = await fetch(url);
+    if (response.ok) {
+        return response.text();
+    }
+
+    throw new Error(`Error loading ${url}: ${response.status} ${response.statusText}`);
+}
+
+/**
+ * Fetches and compiles a Handlebars template asynchronously, reusing cached or in-flight compilations.
+ * @param {string} pathToTemplate Resolved path to the template file
+ * @returns {Promise<CompiledTemplate>} Compiled Handlebars template function
+ */
+function fetchTemplateAsync(pathToTemplate: string): Promise<CompiledTemplate> {
+    const cached = TEMPLATE_CACHE.get(pathToTemplate);
+    if (cached) {
+        return Promise.resolve(cached);
+    }
+
+    const pending = PENDING_TEMPLATES.get(pathToTemplate);
+    if (pending) {
+        return pending;
+    }
+
+    const loadPromise = getUrlAsync(pathToTemplate)
+        .then((templateContent) => {
+            const compiled = Handlebars.compile(templateContent);
+            TEMPLATE_CACHE.set(pathToTemplate, compiled);
+            return compiled;
+        })
+        .finally(() => {
+            PENDING_TEMPLATES.delete(pathToTemplate);
+        });
+
+    PENDING_TEMPLATES.set(pathToTemplate, loadPromise);
+    return loadPromise;
+}
+
+/**
+ * Fetches and compiles a Handlebars template synchronously, reusing cached compilations.
+ * @param {string} pathToTemplate Resolved path to the template file
+ * @returns {CompiledTemplate} Compiled Handlebars template function
+ */
+function fetchTemplateSync(pathToTemplate: string): CompiledTemplate {
+    let template = TEMPLATE_CACHE.get(pathToTemplate);
+    if (!template) {
+        const templateContent = getUrlSync(pathToTemplate);
+        template = Handlebars.compile(templateContent);
+        TEMPLATE_CACHE.set(pathToTemplate, template);
+    }
+    return template;
 }
 
 /**
@@ -58,16 +101,6 @@ function getUrlAsync(url) {
  * @returns {Promise<string>} Rendered template
  */
 export async function renderTemplateAsync(templateId, templateData = {}, sanitize = true, localize = true, fullPath = false) {
-    async function fetchTemplateAsync(pathToTemplate) {
-        let template = TEMPLATE_CACHE.get(pathToTemplate);
-        if (!template) {
-            const templateContent = await getUrlAsync(pathToTemplate);
-            template = Handlebars.compile(templateContent);
-            TEMPLATE_CACHE.set(pathToTemplate, template);
-        }
-        return template;
-    }
-
     try {
         const pathToTemplate = fullPath ? templateId : `/scripts/templates/${templateId}.html`;
         const template = await fetchTemplateAsync(pathToTemplate);
@@ -78,7 +111,7 @@ export async function renderTemplateAsync(templateId, templateData = {}, sanitiz
         }
 
         if (localize) {
-            result = applyLocale(result);
+            result = localizeHtml(result);
         }
 
         return result;
@@ -100,16 +133,6 @@ export async function renderTemplateAsync(templateId, templateData = {}, sanitiz
  * @deprecated Use renderTemplateAsync instead.
  */
 export function renderTemplate(templateId, templateData = {}, sanitize = true, localize = true, fullPath = false) {
-    function fetchTemplateSync(pathToTemplate) {
-        let template = TEMPLATE_CACHE.get(pathToTemplate);
-        if (!template) {
-            const templateContent = getUrlSync(pathToTemplate);
-            template = Handlebars.compile(templateContent);
-            TEMPLATE_CACHE.set(pathToTemplate, template);
-        }
-        return template;
-    }
-
     try {
         const pathToTemplate = fullPath ? templateId : `/scripts/templates/${templateId}.html`;
         const template = fetchTemplateSync(pathToTemplate);
@@ -120,7 +143,7 @@ export function renderTemplate(templateId, templateData = {}, sanitize = true, l
         }
 
         if (localize) {
-            result = applyLocale(result);
+            result = localizeHtml(result);
         }
 
         return result;
