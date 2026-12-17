@@ -1225,7 +1225,13 @@ function registerReasoningMacros() {
     });
 }
 
+let reasoningEventHandlersInitialized = false;
+
 function setReasoningEventHandlers() {
+    if (reasoningEventHandlersInitialized) {
+        return;
+    }
+    reasoningEventHandlersInitialized = true;
     /**
      * Updates the reasoning block of a message from a value.
      * @param {object} message Message object
@@ -1329,6 +1335,9 @@ function setReasoningEventHandlers() {
         }
 
         const textarea = messageBlock.find('.reasoning_edit_textarea');
+        if (!textarea.length) {
+            return;
+        }
         let newReasoning = String(textarea.val());
         newReasoning = substituteParams(newReasoning);
         textarea.remove();

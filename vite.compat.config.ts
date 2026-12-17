@@ -57,9 +57,19 @@ export default defineConfig({
         rollupOptions: {
             input: collectClientEntries(),
             preserveEntrySignatures: 'strict',
-            external: (id) => {
-                // Static vendor scripts served from public/lib/
-                return id.startsWith('/lib/') || id.startsWith('./lib/') || id.startsWith('../lib/') || id.startsWith('../../lib/');
+            external: (id, importer) => {
+                // Static vendor scripts served from public/lib/ — never externalize internal imports inside node_modules!
+                if (importer && importer.includes('node_modules')) {
+                    return false;
+                }
+                if (id.startsWith('/lib/')) {
+                    return true;
+                }
+                if (importer && (id.startsWith('./lib/') || id.startsWith('../lib/') || id.startsWith('../../lib/'))) {
+                    const resolved = path.resolve(path.dirname(importer), id);
+                    return resolved.startsWith(path.resolve(clientRoot, 'lib') + path.sep);
+                }
+                return false;
             },
             output: {
                 format: 'es',

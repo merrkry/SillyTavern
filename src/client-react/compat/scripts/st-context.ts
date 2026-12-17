@@ -179,30 +179,55 @@ const macrosCompat = {
 };
 
 export function getContext() {
-    const state = useAppStore.getState();
-    const activeChar = state.this_chid !== undefined ? state.characters[state.this_chid] : undefined;
-    const activeGroup = state.selected_group ? state.groups.find((g) => g.id === state.selected_group) : undefined;
-
     return {
         accountStorage,
-        chat,
-        characters,
-        groups,
-        name1,
-        name2,
-        characterId: this_chid,
-        groupId: selected_group,
-        chatId: state.currentChatId ?? (activeGroup ? activeGroup.chat_id : activeChar?.chat),
+        get chat() {
+            return chat;
+        },
+        get characters() {
+            return characters;
+        },
+        get groups() {
+            return groups;
+        },
+        get name1() {
+            return name1;
+        },
+        get name2() {
+            return name2;
+        },
+        get characterId() {
+            return this_chid;
+        },
+        get groupId() {
+            return selected_group;
+        },
+        get chatId() {
+            const state = useAppStore.getState();
+            const activeChar = state.this_chid !== undefined ? state.characters[state.this_chid] : undefined;
+            const activeGroup = state.selected_group
+                ? state.groups.find((g) => g.id === state.selected_group)
+                : undefined;
+            return state.currentChatId ?? (activeGroup ? activeGroup.chat_id : activeChar?.chat);
+        },
         getCurrentChatId,
         getRequestHeaders,
         reloadCurrentChat,
         renameChat,
         saveSettingsDebounced,
-        onlineStatus: online_status,
-        maxContext: Number(max_context),
-        chatMetadata: chat_metadata,
+        get onlineStatus() {
+            return online_status;
+        },
+        get maxContext() {
+            return Number(max_context);
+        },
+        get chatMetadata() {
+            return chat_metadata;
+        },
         saveMetadataDebounced,
-        streamingProcessor,
+        get streamingProcessor() {
+            return streamingProcessor;
+        },
         eventSource,
         eventTypes: event_types,
         addOneMessage,
@@ -216,7 +241,9 @@ export function getContext() {
         getTextTokens,
         getTokenCount,
         getTokenCountAsync,
-        extensionPrompts: extension_prompts,
+        get extensionPrompts() {
+            return extension_prompts;
+        },
         setExtensionPrompt,
         updateChatMetadata,
         saveChat: saveChatConditional,
@@ -255,8 +282,12 @@ export function getContext() {
         callGenericPopup,
         showLoader: loader.show,
         hideLoader: loader.hide,
-        mainApi: main_api,
-        extensionSettings: extension_settings,
+        get mainApi() {
+            return main_api;
+        },
+        get extensionSettings() {
+            return extension_settings;
+        },
         ModuleWorkerWrapper,
         getTokenizerModel,
         generateQuietPrompt,
@@ -273,17 +304,27 @@ export function getContext() {
         translate,
         getCurrentLocale,
         addLocaleData,
-        tags: state.tags,
-        tagMap: state.tag_map,
-        menuType: menu_type,
+        get tags() {
+            return useAppStore.getState().tags;
+        },
+        get tagMap() {
+            return useAppStore.getState().tag_map;
+        },
+        get menuType() {
+            return menu_type;
+        },
         createCharacterData: create_save,
         event_types,
         Popup,
         POPUP_TYPE,
         POPUP_RESULT,
-        chatCompletionSettings: oai_settings,
+        get chatCompletionSettings() {
+            return oai_settings;
+        },
         textCompletionSettings: {},
-        powerUserSettings: power_user,
+        get powerUserSettings() {
+            return power_user;
+        },
         getCharacters,
         getOneCharacter,
         getCharacterCardFields,

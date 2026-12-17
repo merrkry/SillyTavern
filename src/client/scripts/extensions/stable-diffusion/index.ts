@@ -1822,6 +1822,9 @@ async function loadVaes() {
 }
 
 async function loadComfyWorkflows() {
+    if (extension_settings.sd.source !== sources.comfy) {
+        return;
+    }
     try {
         $('#sd_comfy_workflow').empty();
         const result = await fetch('/api/sd/comfy/workflows', {
@@ -1829,6 +1832,9 @@ async function loadComfyWorkflows() {
             headers: getRequestHeaders(),
             body: JSON.stringify({}),
         });
+        if (result.status === 404) {
+            return;
+        }
         if (!result.ok) {
             throw new Error('ComfyUI returned an error.');
         }

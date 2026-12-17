@@ -19,9 +19,7 @@ export function shiftDownByOne(index: number): number {
 
 export function canUseNegativeLookbehind(): boolean {
     try {
-        // eslint-disable-next-line no-new
-        /(?<!a)b/;
-        return true;
+        return /(?<!a)b/.test('b');
     } catch {
         return false;
     }
