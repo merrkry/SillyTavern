@@ -1,8 +1,9 @@
-import { EventEmitter } from 'node:events';
-import { CsrfSyncedToken } from 'csrf-sync';
-import { UserDirectoryList, User } from './src/users.js';
-import { CommandLineArguments } from './src/command-line.js';
-import { EVENT_NAMES } from './src/server-events.js';
+import type { EventEmitter } from 'node:events';
+import type {} from 'cookie-session';
+import type { CsrfSyncedToken } from 'csrf-sync';
+import type { CommandLineArguments } from './src/server/core/command-line.js';
+import type { EVENT_NAMES } from './src/server/core/server-events.js';
+import type { User, UserDirectoryList } from './src/server/core/users.js';
 
 /**
  * Event payload for SERVER_STARTED event.
@@ -22,7 +23,7 @@ export interface ServerEventMap {
 }
 
 declare global {
-    declare namespace NodeJS {
+    namespace NodeJS {
         export interface Process {
             /**
              * A global instance of the server events emitter.
@@ -31,7 +32,7 @@ declare global {
         }
     }
 
-    declare namespace CookieSessionInterfaces {
+    namespace CookieSessionInterfaces {
         export interface CookieSessionObject {
             /**
              * The CSRF token for the session.

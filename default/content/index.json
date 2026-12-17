@@ -132,38 +132,6 @@
         "type": "avatar"
     },
     {
-        "filename": "Default_Comfy_Workflow.json",
-        "type": "workflow"
-    },
-    {
-        "filename": "Char_Avatar_Comfy_Workflow.json",
-        "type": "workflow"
-    },
-    {
-        "filename": "presets/kobold/Deterministic.json",
-        "type": "kobold_preset"
-    },
-    {
-        "filename": "presets/kobold/Neutral.json",
-        "type": "kobold_preset"
-    },
-    {
-        "filename": "presets/kobold/RecoveredRuins.json",
-        "type": "kobold_preset"
-    },
-    {
-        "filename": "presets/kobold/Universal-Creative.json",
-        "type": "kobold_preset"
-    },
-    {
-        "filename": "presets/kobold/Universal-Light.json",
-        "type": "kobold_preset"
-    },
-    {
-        "filename": "presets/kobold/Universal-Super-Creative.json",
-        "type": "kobold_preset"
-    },
-    {
         "filename": "presets/novel/Asper-Kayra.json",
         "type": "novel_preset"
     },
@@ -258,30 +226,6 @@
     {
         "filename": "presets/novel/Erato-Zany Scribe.json",
         "type": "novel_preset"
-    },
-    {
-        "filename": "presets/textgen/Default.json",
-        "type": "textgen_preset"
-    },
-    {
-        "filename": "presets/textgen/Deterministic.json",
-        "type": "textgen_preset"
-    },
-    {
-        "filename": "presets/textgen/Neutral.json",
-        "type": "textgen_preset"
-    },
-    {
-        "filename": "presets/textgen/Universal-Creative.json",
-        "type": "textgen_preset"
-    },
-    {
-        "filename": "presets/textgen/Universal-Light.json",
-        "type": "textgen_preset"
-    },
-    {
-        "filename": "presets/textgen/Universal-Super-Creative.json",
-        "type": "textgen_preset"
     },
     {
         "filename": "presets/openai/Default.json",
@@ -469,10 +413,6 @@
     },
     {
         "filename": "presets/instruct/ChatML-Names.json",
-        "type": "instruct"
-    },
-    {
-        "filename": "presets/instruct/KoboldAI.json",
         "type": "instruct"
     },
     {
