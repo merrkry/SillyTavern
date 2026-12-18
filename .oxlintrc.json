@@ -13,6 +13,7 @@
     "src/tokenizers/**"
   ],
   "rules": {
-    "no-unused-vars": "warn"
+    "no-unused-vars": "warn",
+    "no-underscore-dangle": ["warn", { "allow": ["_MIGRATED", "_dispatch"] }]
   }
 }

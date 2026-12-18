@@ -30,92 +30,107 @@ class MacroParserImpl extends CstParser {
         });
         const Tokens = MacroLexer.tokens;
 
-        const $ = this;
-
         // Top-level document rule that can handle both plaintext and macros
-        $.document = $.RULE('document', () => {
-            $.MANY(() => {
-                $.OR([
-                    { ALT: () => $.CONSUME(Tokens.Plaintext, { LABEL: 'plaintext' }) },
-                    { ALT: () => $.CONSUME(Tokens.PlaintextOpenBrace, { LABEL: 'plaintext' }) },
-                    { ALT: () => $.SUBRULE($.macro) },
-                    { ALT: () => $.CONSUME(Tokens.Macro.Start, { LABEL: 'plaintext' }) },
+        this.document = this.RULE('document', () => {
+            this.MANY(() => {
+                this.OR([
+                    { ALT: () => this.CONSUME(Tokens.Plaintext, { LABEL: 'plaintext' }) },
+                    { ALT: () => this.CONSUME(Tokens.PlaintextOpenBrace, { LABEL: 'plaintext' }) },
+                    { ALT: () => this.SUBRULE(this.macro) },
+                    { ALT: () => this.CONSUME(Tokens.Macro.Start, { LABEL: 'plaintext' }) },
                 ]);
             });
         });
 
         // Basic Macro Structure - can be either a regular macro or a variable expression
-        $.macro = $.RULE('macro', () => {
-            $.CONSUME(Tokens.Macro.Start);
+        this.macro = this.RULE('macro', () => {
+            this.CONSUME(Tokens.Macro.Start);
 
             // Optional flags before the identifier (e.g., {{!user}}, {{?~macro}}, {{>filtered}})
             // Both regular flags and filter flag are captured under the 'flags' label
-            $.MANY(() => {
-                $.OR1([
-                    { ALT: () => $.CONSUME(Tokens.Macro.Flags, { LABEL: 'flags' }) },
-                    { ALT: () => $.CONSUME(Tokens.Macro.FilterFlag, { LABEL: 'flags' }) },
+            this.MANY(() => {
+                this.OR1([
+                    { ALT: () => this.CONSUME(Tokens.Macro.Flags, { LABEL: 'flags' }) },
+                    { ALT: () => this.CONSUME(Tokens.Macro.FilterFlag, { LABEL: 'flags' }) },
                 ]);
             });
 
             // Branch: either a variable expression (starts with . or $) or a regular macro
-            $.OR([
+            this.OR([
                 // Variable expression branch
-                { ALT: () => $.SUBRULE($.variableExpr) },
+                { ALT: () => this.SUBRULE(this.variableExpr) },
                 // Regular macro branch
-                { ALT: () => $.SUBRULE($.macroBody) },
+                { ALT: () => this.SUBRULE(this.macroBody) },
             ]);
 
-            $.CONSUME(Tokens.Macro.End);
+            this.CONSUME(Tokens.Macro.End);
         });
 
         // Regular macro body (flags + identifier + optional arguments)
-        $.macroBody = $.RULE('macroBody', () => {
+        this.macroBody = this.RULE('macroBody', () => {
             // Macro identifier (name)
-            $.OR2([
-                { ALT: () => $.CONSUME(Tokens.Macro.DoubleSlash, { LABEL: 'Macro.identifier' }) },
-                { ALT: () => $.CONSUME(Tokens.Macro.Identifier, { LABEL: 'Macro.identifier' }) },
+            this.OR2([
+                { ALT: () => this.CONSUME(Tokens.Macro.DoubleSlash, { LABEL: 'Macro.identifier' }) },
+                { ALT: () => this.CONSUME(Tokens.Macro.Identifier, { LABEL: 'Macro.identifier' }) },
             ]);
-            $.OPTION(() => $.SUBRULE($.arguments));
+            this.OPTION(() => this.SUBRULE(this.arguments));
         });
 
         // Variable expression: .varName or $varName with optional operator
-        $.variableExpr = $.RULE('variableExpr', () => {
+        this.variableExpr = this.RULE('variableExpr', () => {
             // Variable scope prefix
-            $.OR3([
-                { ALT: () => $.CONSUME(Tokens.Var.LocalPrefix, { LABEL: 'Var.scope' }) },
-                { ALT: () => $.CONSUME(Tokens.Var.GlobalPrefix, { LABEL: 'Var.scope' }) },
+            this.OR3([
+                { ALT: () => this.CONSUME(Tokens.Var.LocalPrefix, { LABEL: 'Var.scope' }) },
+                { ALT: () => this.CONSUME(Tokens.Var.GlobalPrefix, { LABEL: 'Var.scope' }) },
             ]);
 
             // Variable identifier (name)
-            $.CONSUME(Tokens.Var.Identifier, { LABEL: 'Var.identifier' });
+            this.CONSUME(Tokens.Var.Identifier, { LABEL: 'Var.identifier' });
 
             // Optional operator (and expression, if operator requires one)
-            $.OPTION2(() => $.SUBRULE($.variableOperator));
+            this.OPTION2(() => this.SUBRULE(this.variableOperator));
         });
 
         // Variable operator: ++, --, = value, += value, -= value, ||, ??, ||=, ??=, ==, !=, >, >=, <, <=
-        $.variableOperator = $.RULE('variableOperator', () => {
-            $.OR4([
-                { ALT: () => $.CONSUME(Tokens.Var.Operators.Increment, { LABEL: 'Var.operator' }) },
-                { ALT: () => $.CONSUME(Tokens.Var.Operators.Decrement, { LABEL: 'Var.operator' }) },
+        this.variableOperator = this.RULE('variableOperator', () => {
+            this.OR4([
+                { ALT: () => this.CONSUME(Tokens.Var.Operators.Increment, { LABEL: 'Var.operator' }) },
+                { ALT: () => this.CONSUME(Tokens.Var.Operators.Decrement, { LABEL: 'Var.operator' }) },
                 {
                     ALT: () => {
-                        $.OR5([
-                            { ALT: () => $.CONSUME(Tokens.Var.Operators.NullishCoalescingEquals, { LABEL: 'Var.operator' }) },
-                            { ALT: () => $.CONSUME(Tokens.Var.Operators.NullishCoalescing, { LABEL: 'Var.operator' }) },
-                            { ALT: () => $.CONSUME(Tokens.Var.Operators.LogicalOrEquals, { LABEL: 'Var.operator' }) },
-                            { ALT: () => $.CONSUME(Tokens.Var.Operators.LogicalOr, { LABEL: 'Var.operator' }) },
-                            { ALT: () => $.CONSUME(Tokens.Var.Operators.MinusEquals, { LABEL: 'Var.operator' }) },
-                            { ALT: () => $.CONSUME(Tokens.Var.Operators.DoubleEquals, { LABEL: 'Var.operator' }) },
-                            { ALT: () => $.CONSUME(Tokens.Var.Operators.NotEquals, { LABEL: 'Var.operator' }) },
-                            { ALT: () => $.CONSUME(Tokens.Var.Operators.GreaterThanOrEqual, { LABEL: 'Var.operator' }) },
-                            { ALT: () => $.CONSUME(Tokens.Var.Operators.GreaterThan, { LABEL: 'Var.operator' }) },
-                            { ALT: () => $.CONSUME(Tokens.Var.Operators.LessThanOrEqual, { LABEL: 'Var.operator' }) },
-                            { ALT: () => $.CONSUME(Tokens.Var.Operators.LessThan, { LABEL: 'Var.operator' }) },
-                            { ALT: () => $.CONSUME(Tokens.Var.Operators.PlusEquals, { LABEL: 'Var.operator' }) },
-                            { ALT: () => $.CONSUME(Tokens.Var.Operators.Equals, { LABEL: 'Var.operator' }) },
+                        this.OR5([
+                            {
+                                ALT: () =>
+                                    this.CONSUME(Tokens.Var.Operators.NullishCoalescingEquals, {
+                                        LABEL: 'Var.operator',
+                                    }),
+                            },
+                            {
+                                ALT: () =>
+                                    this.CONSUME(Tokens.Var.Operators.NullishCoalescing, { LABEL: 'Var.operator' }),
+                            },
+                            {
+                                ALT: () =>
+                                    this.CONSUME(Tokens.Var.Operators.LogicalOrEquals, { LABEL: 'Var.operator' }),
+                            },
+                            { ALT: () => this.CONSUME(Tokens.Var.Operators.LogicalOr, { LABEL: 'Var.operator' }) },
+                            { ALT: () => this.CONSUME(Tokens.Var.Operators.MinusEquals, { LABEL: 'Var.operator' }) },
+                            { ALT: () => this.CONSUME(Tokens.Var.Operators.DoubleEquals, { LABEL: 'Var.operator' }) },
+                            { ALT: () => this.CONSUME(Tokens.Var.Operators.NotEquals, { LABEL: 'Var.operator' }) },
+                            {
+                                ALT: () =>
+                                    this.CONSUME(Tokens.Var.Operators.GreaterThanOrEqual, { LABEL: 'Var.operator' }),
+                            },
+                            { ALT: () => this.CONSUME(Tokens.Var.Operators.GreaterThan, { LABEL: 'Var.operator' }) },
+                            {
+                                ALT: () =>
+                                    this.CONSUME(Tokens.Var.Operators.LessThanOrEqual, { LABEL: 'Var.operator' }),
+                            },
+                            { ALT: () => this.CONSUME(Tokens.Var.Operators.LessThan, { LABEL: 'Var.operator' }) },
+                            { ALT: () => this.CONSUME(Tokens.Var.Operators.PlusEquals, { LABEL: 'Var.operator' }) },
+                            { ALT: () => this.CONSUME(Tokens.Var.Operators.Equals, { LABEL: 'Var.operator' }) },
                         ]);
-                        $.SUBRULE($.variableValue, { LABEL: 'Var.value' });
+                        this.SUBRULE(this.variableValue, { LABEL: 'Var.value' });
                     },
                 },
             ]);
@@ -123,34 +138,34 @@ class MacroParserImpl extends CstParser {
 
         // Variable value: everything after = or += until the end
         // Can contain nested macros and any other tokens
-        $.variableValue = $.RULE('variableValue', () => {
-            $.MANY2(() => {
-                $.OR5([
-                    { ALT: () => $.SUBRULE($.macro) }, // Nested macros
-                    { ALT: () => $.CONSUME(Tokens.Identifier) },
-                    { ALT: () => $.CONSUME(Tokens.Unknown) },
+        this.variableValue = this.RULE('variableValue', () => {
+            this.MANY2(() => {
+                this.OR5([
+                    { ALT: () => this.SUBRULE(this.macro) }, // Nested macros
+                    { ALT: () => this.CONSUME(Tokens.Identifier) },
+                    { ALT: () => this.CONSUME(Tokens.Unknown) },
                 ]);
             });
         });
 
         // Arguments Parsing
-        $.arguments = $.RULE('arguments', () => {
-            $.OR([
+        this.arguments = this.RULE('arguments', () => {
+            this.OR([
                 {
                     ALT: () => {
-                        $.CONSUME(Tokens.Args.DoubleColon, { LABEL: 'separator' });
-                        $.AT_LEAST_ONE_SEP({
+                        this.CONSUME(Tokens.Args.DoubleColon, { LABEL: 'separator' });
+                        this.AT_LEAST_ONE_SEP({
                             SEP: Tokens.Args.DoubleColon,
-                            DEF: () => $.SUBRULE($.argument, { LABEL: 'argument' }),
+                            DEF: () => this.SUBRULE(this.argument, { LABEL: 'argument' }),
                         });
                     },
                 },
                 {
                     ALT: () => {
-                        $.OPTION(() => {
-                            $.CONSUME(Tokens.Args.Colon, { LABEL: 'separator' });
+                        this.OPTION(() => {
+                            this.CONSUME(Tokens.Args.Colon, { LABEL: 'separator' });
                         });
-                        $.SUBRULE($.argumentAllowingColons, { LABEL: 'argument' });
+                        this.SUBRULE(this.argumentAllowingColons, { LABEL: 'argument' });
                     },
                     // So, this is a bit hacky. But implemented below, the argument capture does explicitly exclude double colons
                     // from being captured as the first token. The potential ambiguity chevrotain claims here is not possible.
@@ -162,25 +177,22 @@ class MacroParserImpl extends CstParser {
 
         // List the argument tokens here, as we need two rules, one to be able to parse with double colons and one without
         const validArgumentTokens = [
-            { ALT: () => $.SUBRULE($.macro) }, // Nested Macros
-            { ALT: () => $.CONSUME(Tokens.Identifier) },
-            { ALT: () => $.CONSUME(Tokens.Unknown) },
-            { ALT: () => $.CONSUME(Tokens.Args.Colon) },
-            { ALT: () => $.CONSUME(Tokens.Args.Equals) },
-            { ALT: () => $.CONSUME(Tokens.Args.Quote) },
+            { ALT: () => this.SUBRULE(this.macro) }, // Nested Macros
+            { ALT: () => this.CONSUME(Tokens.Identifier) },
+            { ALT: () => this.CONSUME(Tokens.Unknown) },
+            { ALT: () => this.CONSUME(Tokens.Args.Colon) },
+            { ALT: () => this.CONSUME(Tokens.Args.Equals) },
+            { ALT: () => this.CONSUME(Tokens.Args.Quote) },
         ];
 
-        $.argument = $.RULE('argument', () => {
-            $.MANY(() => {
-                $.OR([...validArgumentTokens]);
+        this.argument = this.RULE('argument', () => {
+            this.MANY(() => {
+                this.OR([...validArgumentTokens]);
             });
         });
-        $.argumentAllowingColons = $.RULE('argumentAllowingColons', () => {
-            $.AT_LEAST_ONE(() => {
-                $.OR([
-                    ...validArgumentTokens,
-                    { ALT: () => $.CONSUME(Tokens.Args.DoubleColon) },
-                ]);
+        this.argumentAllowingColons = this.RULE('argumentAllowingColons', () => {
+            this.AT_LEAST_ONE(() => {
+                this.OR([...validArgumentTokens, { ALT: () => this.CONSUME(Tokens.Args.DoubleColon) }]);
             });
         });
 

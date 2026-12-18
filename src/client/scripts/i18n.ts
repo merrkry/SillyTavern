@@ -43,21 +43,26 @@ export function addLocaleData(localeId, data) {
  * @type {MutationObserver}
  */
 const observer = new MutationObserver(mutations => {
-    mutations.forEach(mutation => {
-        mutation.addedNodes.forEach(node => {
-            if (node.nodeType === Node.ELEMENT_NODE && node instanceof Element) {
-                if (node.hasAttribute('data-i18n')) {
-                    translateElement(node);
+    const seen = new Set<Element>();
+    for (const mutation of mutations) {
+        if (mutation.type === 'childList') {
+            for (const node of mutation.addedNodes) {
+                if (node instanceof Element && !seen.has(node)) {
+                    seen.add(node);
+                    if (node.hasAttribute('data-i18n')) {
+                        translateElement(node);
+                    }
+                    if (node.childElementCount > 0) {
+                        for (const element of node.querySelectorAll('[data-i18n]')) {
+                            translateElement(element);
+                        }
+                    }
                 }
-                node.querySelectorAll('[data-i18n]').forEach(element => {
-                    translateElement(element);
-                });
             }
-        });
-        if (mutation.attributeName === 'data-i18n' && mutation.target instanceof Element) {
+        } else if (mutation.attributeName === 'data-i18n' && mutation.target instanceof Element) {
             translateElement(mutation.target);
         }
-    });
+    }
 });
 
 /**

@@ -1,7 +1,7 @@
 import type { TokenType } from 'chevrotain';
 import { chevrotain } from '../../../lib.js';
-const { createToken, Lexer } = chevrotain;
 
+const { createToken, Lexer } = chevrotain;
 
 /** Regex for lexer token matching (no anchors). */
 const IDENTIFIER_LEXER_PATTERN = /[a-zA-Z][\w-_]*/;
@@ -43,7 +43,7 @@ const modes = Object.freeze({
  * @readonly
  */
 const Tokens = Object.freeze({
-/** General capture-all plaintext without macros. Consumes any character that is not the first '{' of a macro opener '{{'. */
+    /** General capture-all plaintext without macros. Consumes any character that is not the first '{' of a macro opener '{{'. */
     Plaintext: createToken({ name: 'Plaintext', pattern: /(?:[^{]|\{(?!\{))+/u, line_breaks: true }),
     /** Single literal '{' that appears immediately before a macro opener '{{' */
     PlaintextOpenBrace: createToken({ name: 'Plaintext.OpenBrace', pattern: /\{(?=\{\{)/ }),
@@ -72,7 +72,11 @@ const Tokens = Object.freeze({
          */
         Identifier: createToken({ name: 'Macro.Identifier', pattern: IDENTIFIER_LEXER_PATTERN }),
         /** At the end of an identifier, there has to be whitspace, or must be directly followed by colon/double-colon separator, output modifier or closing braces */
-        EndOfIdentifier: createToken({ name: 'Macro.EndOfIdentifier', pattern: /(?:\s+|(?=:{1,2})|(?=[|}]))/, group: Lexer.SKIPPED }),
+        EndOfIdentifier: createToken({
+            name: 'Macro.EndOfIdentifier',
+            pattern: /(?:\s+|(?=:{1,2})|(?=[|}]))/,
+            group: Lexer.SKIPPED,
+        }),
         BeforeEnd: createToken({ name: 'Macro.BeforeEnd', pattern: /(?=\}\})/, group: Lexer.SKIPPED }),
         End: createToken({ name: 'Macro.End', pattern: /\}\}/ }),
     },
@@ -90,7 +94,11 @@ const Tokens = Object.freeze({
         Pipe: createToken({ name: 'Filter.Pipe', pattern: /\|/ }),
         Identifier: createToken({ name: 'Filter.Identifier', pattern: IDENTIFIER_LEXER_PATTERN }),
         /** At the end of an identifier, there has to be whitspace, or must be directly followed by colon/double-colon separator, output modifier or closing braces */
-        EndOfIdentifier: createToken({ name: 'Filter.EndOfIdentifier', pattern: /(?:\s+|(?=:{1,2})|(?=[|}]))/, group: Lexer.SKIPPED }),
+        EndOfIdentifier: createToken({
+            name: 'Filter.EndOfIdentifier',
+            pattern: /(?:\s+|(?=:{1,2})|(?=[|}]))/,
+            group: Lexer.SKIPPED,
+        }),
     },
 
     // All tokens that can be captured inside a macro
@@ -263,7 +271,9 @@ const Def = {
             // Check for operators - order matters: longer patterns first
             using(Tokens.Var.Operators.Increment),
             using(Tokens.Var.Operators.Decrement),
-            enter(Tokens.Var.Operators.NullishCoalescingEquals, modes.var_value, { andExits: modes.var_after_identifier }),
+            enter(Tokens.Var.Operators.NullishCoalescingEquals, modes.var_value, {
+                andExits: modes.var_after_identifier,
+            }),
             enter(Tokens.Var.Operators.NullishCoalescing, modes.var_value, { andExits: modes.var_after_identifier }),
             enter(Tokens.Var.Operators.LogicalOrEquals, modes.var_value, { andExits: modes.var_after_identifier }),
             enter(Tokens.Var.Operators.LogicalOr, modes.var_value, { andExits: modes.var_after_identifier }),
