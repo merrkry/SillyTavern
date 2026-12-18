@@ -54,6 +54,9 @@ pnpm test:e2e
 
 # Optional: verify against a local checkout of JS-Slash-Runner
 ST_JSR_PATH=/path/to/JS-Slash-Runner pnpm test:e2e tests/e2e/shared/plugin-contract.e2e.ts
+
+# Regenerate the upstream ESM/context/DOM compatibility baseline (requires upstream/release ref)
+pnpm compat:generate
 ```
 
 ## Project Layout
@@ -63,6 +66,7 @@ ST_JSR_PATH=/path/to/JS-Slash-Runner pnpm test:e2e tests/e2e/shared/plugin-contr
 - `src/client/`: DOM-compatible TypeScript frontend built with `vite.config.ts` -> `dist/client/`
   - `src/client/core/`: Strictly typed, DOM-free core engines and data structures (`tsconfig.client-strict.json`)
   - `src/client/scripts/`: UI controllers and SillyTavern ESM compatibility modules
+- `tests/compat/`: Upstream SillyTavern compatibility baseline (`upstream-api-baseline.json`) and generator
 - `tests/unit/`: Vitest unit and regression test suites
 - `tests/e2e/`: Playwright end-to-end suites
 

@@ -62,3 +62,4 @@ public/scripts/extensions/third-party
 yarn.lock
 *.code-workspace
 test-results/
+.ci-plugins/

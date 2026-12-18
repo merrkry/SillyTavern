@@ -95,6 +95,60 @@ jobs:
           path: test-results/
           retention-days: 7
 
+  plugin-compat:
+    name: Plugin Compatibility (JS-Slash-Runner)
+    runs-on: ubuntu-latest
+    needs: check
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Checkout pinned JS-Slash-Runner baseline
+        uses: actions/checkout@v4
+        with:
+          repository: N0VI028/JS-Slash-Runner
+          ref: 95e70517470d1349888a48990783f4fa09f4fd12
+          path: .ci-plugins/JS-Slash-Runner
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build server and client
+        run: pnpm build
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Run plugin contract & JS-Slash-Runner E2E
+        env:
+          ST_JSR_PATH: ${{ github.workspace }}/.ci-plugins/JS-Slash-Runner
+        run: pnpm exec playwright test tests/e2e/shared/plugin-contract.e2e.ts
+
+      - name: Upload Playwright failure traces
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-test-results-plugin-compat
+          path: test-results/
+          retention-days: 7
+
   docker:
     name: Docker Build Check
     runs-on: ubuntu-latest

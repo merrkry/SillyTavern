@@ -1,140 +1,113 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { expect, test } from '@playwright/test';
+import type { UpstreamCompatBaseline } from '../../compat/types.js';
 import { testSetup } from '../helpers/test-utils.js';
 
-const JSR_REQUIRED_MODULES = [
-    '/script.js',
-    '/lib.js',
-    '/scripts/PromptManager.js',
-    '/scripts/RossAscends-mods.js',
-    '/scripts/authors-note.js',
-    '/scripts/chats.js',
-    '/scripts/custom-request.js',
-    '/scripts/events.js',
-    '/scripts/extensions.js',
-    '/scripts/extensions/quick-reply/index.js',
-    '/scripts/extensions/quick-reply/src/QuickReplySet.js',
-    '/scripts/extensions/regex/engine.js',
-    '/scripts/extensions/shared.js',
-    '/scripts/f-localStorage.js',
-    '/scripts/group-chats.js',
-    '/scripts/i18n.js',
-    '/scripts/instruct-mode.js',
-    '/scripts/itemized-prompts.js',
-    '/scripts/macros.js',
-    '/scripts/macros/engine/MacroRegistry.js',
-    '/scripts/macros/macro-system.js',
-    '/scripts/openai.js',
-    '/scripts/personas.js',
-    '/scripts/popup.js',
-    '/scripts/power-user.js',
-    '/scripts/preset-manager.js',
-    '/scripts/reasoning.js',
-    '/scripts/slash-commands.js',
-    '/scripts/slash-commands/SlashCommand.js',
-    '/scripts/slash-commands/SlashCommandAbortController.js',
-    '/scripts/slash-commands/SlashCommandArgument.js',
-    '/scripts/slash-commands/SlashCommandBreakController.js',
-    '/scripts/slash-commands/SlashCommandClosure.js',
-    '/scripts/slash-commands/SlashCommandClosureResult.js',
-    '/scripts/slash-commands/SlashCommandCommonEnumsProvider.js',
-    '/scripts/slash-commands/SlashCommandEnumValue.js',
-    '/scripts/slash-commands/SlashCommandNamedArgumentAssignment.js',
-    '/scripts/slash-commands/SlashCommandParser.js',
-    '/scripts/slash-commands/SlashCommandScope.js',
-    '/scripts/sse-stream.js',
-    '/scripts/st-context.js',
-    '/scripts/tags.js',
-    '/scripts/textgen-settings.js',
-    '/scripts/tokenizers.js',
-    '/scripts/user.js',
-    '/scripts/util/AccountStorage.js',
-    '/scripts/utils.js',
-    '/scripts/variables.js',
-    '/scripts/world-info.js',
-];
+const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+const baseline = JSON.parse(
+    fs.readFileSync(path.join(rootDir, 'tests/compat/upstream-api-baseline.json'), 'utf8'),
+) as UpstreamCompatBaseline;
 
 test.describe('Plugin API & Preset Compatibility Contract', () => {
-    test('exposes all SillyTavern ESM modules, globals, and host DOM containers', async ({ page }) => {
+    test('exposes all baseline ESM modules, exports, live bindings, globals, getContext() keys, and DOM hosts', async ({
+        page,
+    }) => {
         const pageErrors: string[] = [];
         page.on('pageerror', (err) => pageErrors.push(err.message));
 
         await testSetup.awaitST({ page });
 
-        const report = await page.evaluate(async (modules) => {
-            const loaded: Record<string, string[]> = {};
-            const failed: Record<string, string> = {};
+        const skipSet = new Set(baseline.runtimeImportSkip);
+        const runtimeModules = Object.entries(baseline.modules).filter(([modPath]) => !skipSet.has(modPath));
 
-            for (const modPath of modules) {
-                try {
-                    const mod = await import(modPath);
-                    loaded[modPath] = Object.keys(mod);
-                } catch (err) {
-                    failed[modPath] = err instanceof Error ? err.message : String(err);
+        const report = await page.evaluate(
+            async ({ modules, contextKeys, windowGlobals, domHosts, liveBindingChecks }) => {
+                const failedImports: Record<string, string> = {};
+                const missingExports: Record<string, string[]> = {};
+                const loadedModules = new Map<string, Record<string, unknown>>();
+
+                for (const [modPath, requiredExports] of modules) {
+                    try {
+                        const mod = (await import(modPath)) as Record<string, unknown>;
+                        loadedModules.set(modPath, mod);
+                        const missing = requiredExports.filter((exportName) => !(exportName in mod));
+                        if (missing.length > 0) {
+                            missingExports[modPath] = missing;
+                        }
+                    } catch (err) {
+                        failedImports[modPath] = err instanceof Error ? err.message : String(err);
+                    }
                 }
-            }
 
-            const w = window as unknown as Record<string, unknown>;
-            const ctx = (w.SillyTavern as { getContext: () => Record<string, unknown> }).getContext();
-            const globals = {
-                jQuery: typeof w.$ === 'function' && typeof w.jQuery === 'function',
-                select2: typeof (w.jQuery as { fn?: { select2?: unknown } } | undefined)?.fn?.select2 === 'function',
-                lodash: typeof w._ === 'function' || typeof w._ === 'object',
-                toastr: typeof w.toastr === 'object' && w.toastr !== null,
-                SillyTavern: typeof w.SillyTavern === 'object' && typeof ctx === 'object',
-            };
-            const domHosts = {
-                extensionsSettings: document.getElementById('extensions_settings') !== null,
-                extensionsMenu: document.getElementById('extensionsMenu') !== null,
-                sheld: document.getElementById('sheld') !== null,
-                chatInsideSheld: document.getElementById('chat')?.parentElement?.id === 'sheld',
-                chat: document.getElementById('chat') !== null,
-                sendForm: document.getElementById('send_form') !== null,
-                nonQRFormItems: document.getElementById('nonQRFormItems') !== null,
-                rmApiBlock: document.getElementById('rm_api_block') !== null,
-                sendTextarea: document.getElementById('send_textarea') !== null,
-                sendBut: document.getElementById('send_but') !== null,
-            };
-            const ctxKeys = [
-                'chat',
-                'characters',
-                'eventSource',
-                'eventTypes',
-                'extensionSettings',
-                'SlashCommandParser',
-                'getPresetManager',
-                'substituteParams',
-                'saveSettingsDebounced',
-                'saveChat',
-                'addOneMessage',
-                'getRequestHeaders',
-            ].filter((key) => !(key in ctx));
+                const win = window as unknown as Record<string, unknown>;
+                const missingGlobals: string[] = [];
+                for (const globalPath of windowGlobals) {
+                    const parts = globalPath.split('.');
+                    let current: unknown = win;
+                    for (const part of parts) {
+                        if (current !== null && (typeof current === 'object' || typeof current === 'function')) {
+                            current = (current as Record<string, unknown>)[part];
+                        } else {
+                            current = undefined;
+                            break;
+                        }
+                    }
+                    if (current === undefined || current === null) {
+                        missingGlobals.push(globalPath);
+                    }
+                }
 
-            return { loadedCount: Object.keys(loaded).length, failed, globals, domHosts, missingCtxKeys: ctxKeys };
-        }, JSR_REQUIRED_MODULES);
+                const stGlobal = win.SillyTavern as { getContext?: () => Record<string, unknown> } | undefined;
+                const ctx = stGlobal?.getContext?.() ?? {};
+                const missingContextKeys = contextKeys.filter((key) => !(key in ctx));
+
+                const brokenLiveBindings: string[] = [];
+                for (const check of liveBindingChecks) {
+                    const mod = loadedModules.get(check.module);
+                    if (!mod || !(check.exportName in mod) || mod[check.exportName] !== ctx[check.contextKey]) {
+                        brokenLiveBindings.push(
+                            `${check.module}#${check.exportName} !== getContext().${check.contextKey}`,
+                        );
+                    }
+                }
+
+                const allDomIds = [...domHosts.staticHtmlIds, ...domHosts.runtimeIds];
+                const missingDomIds = allDomIds.filter((id) => document.getElementById(id) === null);
+                const brokenParentChild = domHosts.parentChild
+                    .filter(({ childId, parentId }) => document.getElementById(childId)?.parentElement?.id !== parentId)
+                    .map(({ childId, parentId }) => `#${childId} parent is not #${parentId}`);
+
+                return {
+                    loadedCount: loadedModules.size,
+                    failedImports,
+                    missingExports,
+                    missingGlobals,
+                    missingContextKeys,
+                    brokenLiveBindings,
+                    missingDomIds,
+                    brokenParentChild,
+                };
+            },
+            {
+                modules: runtimeModules,
+                contextKeys: baseline.contextKeys,
+                windowGlobals: baseline.windowGlobals,
+                domHosts: baseline.domHosts,
+                liveBindingChecks: baseline.liveBindingChecks,
+            },
+        );
 
         expect(pageErrors).toEqual([]);
-        expect(report.failed).toEqual({});
-        expect(report.loadedCount).toBe(JSR_REQUIRED_MODULES.length);
-        expect(report.globals).toEqual({
-            jQuery: true,
-            select2: true,
-            lodash: true,
-            toastr: true,
-            SillyTavern: true,
-        });
-        expect(report.domHosts).toEqual({
-            extensionsSettings: true,
-            extensionsMenu: true,
-            sheld: true,
-            chatInsideSheld: true,
-            chat: true,
-            sendForm: true,
-            nonQRFormItems: true,
-            rmApiBlock: true,
-            sendTextarea: true,
-            sendBut: true,
-        });
-        expect(report.missingCtxKeys).toEqual([]);
+        expect(report.failedImports).toEqual({});
+        expect(report.missingExports).toEqual({});
+        expect(report.loadedCount).toBe(runtimeModules.length);
+        expect(report.missingGlobals).toEqual([]);
+        expect(report.missingContextKeys).toEqual([]);
+        expect(report.brokenLiveBindings).toEqual([]);
+        expect(report.missingDomIds).toEqual([]);
+        expect(report.brokenParentChild).toEqual([]);
     });
 
     test('preserves Worldbook uid 1000001 and arbitrary extra fields on save/reload', async ({ page }) => {
@@ -201,6 +174,144 @@ test.describe('Plugin API & Preset Compatibility Contract', () => {
         expect(result.tavernHelper).toEqual({
             scripts: [{ id: 'script-1', name: 'Hello', enabled: true, content: 'console.log(1)' }],
         });
+    });
+
+    test('preserves Chat Completion preset prompts, prompt_order, and arbitrary extensions fields across server reload', async ({
+        page,
+    }) => {
+        await testSetup.awaitST({ page });
+
+        const presetName = `E2E_Compat_Preset_${Date.now()}`;
+        const result = await page.evaluate(async (name) => {
+            const { getPresetManager } = await import('/scripts/preset-manager.js');
+            const { getPresetApplicationPromise } = await import('/scripts/openai.js');
+            const { getRequestHeaders } = await import('/script.js');
+
+            const pm = getPresetManager('openai');
+            if (!pm) {
+                throw new Error('OpenAI preset manager not available');
+            }
+
+            const originalPresetName = pm.getSelectedPresetName();
+            const basePreset = structuredClone(pm.getCompletionPresetByName(originalPresetName) ?? {});
+            const customPrompt = {
+                identifier: 'e2e_custom_prompt',
+                name: 'E2E Custom Prompt',
+                role: 'system',
+                content: 'Preserve this exact prompt entry.',
+                enabled: true,
+                system_prompt: false,
+                marker: false,
+                injection_position: 1,
+                injection_depth: 2,
+                injection_order: 100,
+                forbid_overrides: false,
+                extra_custom_meta: { tag: 'preset-compat' },
+            };
+            const existingPrompts = Array.isArray(basePreset.prompts) ? basePreset.prompts : [];
+            const existingOrder = Array.isArray(basePreset.prompt_order)
+                ? basePreset.prompt_order
+                : [{ character_id: 100001, order: [] }];
+
+            const payload = {
+                ...basePreset,
+                temperature: 0.87,
+                prompts: [...existingPrompts, customPrompt],
+                prompt_order: existingOrder.map(
+                    (entry: { character_id: number; order: Array<{ identifier: string; enabled: boolean }> }) => ({
+                        ...entry,
+                        order: [...(entry.order ?? []), { identifier: 'e2e_custom_prompt', enabled: true }],
+                    }),
+                ),
+                extensions: {
+                    ...(basePreset.extensions && typeof basePreset.extensions === 'object'
+                        ? basePreset.extensions
+                        : {}),
+                    compat_plugin_data: {
+                        version: 2,
+                        flags: ['alpha', 'beta'],
+                    },
+                },
+            };
+
+            await pm.savePreset(name, payload);
+            await getPresetApplicationPromise();
+            await pm.writePresetExtensionField({
+                name,
+                path: 'compat_plugin_data.writtenViaHelper',
+                value: 'roundtrip_ok',
+            });
+
+            const helperRead = pm.readPresetExtensionField({
+                name,
+                path: 'compat_plugin_data',
+            });
+
+            // Fetch directly from the server API to verify disk serialization preserved every field.
+            const settingsResp = await fetch('/api/settings/get', {
+                method: 'POST',
+                headers: getRequestHeaders(),
+                body: JSON.stringify({}),
+            });
+            const settingsJson = (await settingsResp.json()) as {
+                openai_setting_names?: string[];
+                openai_settings?: string[];
+            };
+            const presetIndex = Array.isArray(settingsJson.openai_setting_names)
+                ? settingsJson.openai_setting_names.indexOf(name)
+                : -1;
+            const persistedRaw =
+                presetIndex >= 0 && Array.isArray(settingsJson.openai_settings)
+                    ? settingsJson.openai_settings[presetIndex]
+                    : null;
+            const persisted = typeof persistedRaw === 'string' ? JSON.parse(persistedRaw) : persistedRaw;
+
+            const deleted = await pm.deletePreset(name);
+
+            const persistedPrompt = Array.isArray(persisted?.prompts)
+                ? persisted.prompts.find((p: { identifier?: string }) => p.identifier === 'e2e_custom_prompt')
+                : null;
+            const persistedOrderHasEntry =
+                Array.isArray(persisted?.prompt_order) &&
+                persisted.prompt_order.some(
+                    (group: { order?: Array<{ identifier?: string; enabled?: boolean }> }) =>
+                        Array.isArray(group.order) &&
+                        group.order.some((o) => o.identifier === 'e2e_custom_prompt' && o.enabled === true),
+                );
+
+            return {
+                helperRead,
+                persistedTemperature: persisted?.temperature ?? null,
+                persistedPrompt,
+                persistedOrderHasEntry,
+                persistedExtensions: persisted?.extensions?.compat_plugin_data ?? null,
+                deleted,
+            };
+        }, presetName);
+
+        expect(result.helperRead).toEqual({
+            version: 2,
+            flags: ['alpha', 'beta'],
+            writtenViaHelper: 'roundtrip_ok',
+        });
+        expect(result.persistedTemperature).toBe(0.87);
+        expect(result.persistedPrompt).toMatchObject({
+            identifier: 'e2e_custom_prompt',
+            name: 'E2E Custom Prompt',
+            role: 'system',
+            content: 'Preserve this exact prompt entry.',
+            enabled: true,
+            injection_position: 1,
+            injection_depth: 2,
+            extra_custom_meta: { tag: 'preset-compat' },
+        });
+        expect(result.persistedOrderHasEntry).toBe(true);
+        expect(result.persistedExtensions).toEqual({
+            version: 2,
+            flags: ['alpha', 'beta'],
+            writtenViaHelper: 'roundtrip_ok',
+        });
+        expect(result.deleted).toBe(true);
     });
 
     test('supports preset manager, events, macros, and slash commands', async ({ page }) => {
@@ -270,6 +381,20 @@ test.describe('Plugin API & Preset Compatibility Contract', () => {
             !process.env.ST_JSR_PATH,
             'Set ST_JSR_PATH to a JS-Slash-Runner checkout to run real extension verification.',
         );
+
+        // Keep the test deterministic and offline-safe: block external network calls (e.g. GitHub update checks).
+        await page.route('**/*', (route) => {
+            const url = route.request().url();
+            if (
+                url.startsWith('http://127.0.0.1') ||
+                url.startsWith('http://localhost') ||
+                url.startsWith('data:') ||
+                url.startsWith('blob:')
+            ) {
+                return route.continue();
+            }
+            return route.abort('blockedbyclient');
+        });
 
         const pageErrors: string[] = [];
         const failedRequests: string[] = [];
