@@ -47,74 +47,58 @@ const listItemSelectors = [
     '.bg_list .bg_example',
 ].join(', ');
 
-const toolbarSelectors = [
-    '.jg-menu',
-].join(', ');
+const toolbarSelectors = '.jg-menu';
+const tabListSelectors = '#bg_tabs .bg_tabs_list';
+const tabItemSelectors = '#bg_tabs .bg_tabs_list .bg_tab_button';
 
-const tabListSelectors = [
-    '#bg_tabs .bg_tabs_list',
-].join(', ');
+const a11yRuleEntries: ReadonlyArray<readonly [selector: string, role: string]> = [
+    [buttonSelectors, 'button'],
+    [listSelectors, 'list'],
+    [listItemSelectors, 'listitem'],
+    [toolbarSelectors, 'toolbar'],
+    [tabListSelectors, 'tablist'],
+    [tabItemSelectors, 'tab'],
+    ['#toast-container .toast', 'status'],
+];
 
-const tabItemSelectors = [
-    '#bg_tabs .bg_tabs_list .bg_tab_button',
-].join(', ');
+const anyA11ySelector = a11yRuleEntries.map(([selector]) => selector).join(', ');
 
-/** @type {Record<string, (element: Element) => void>} */
-const a11yRules = {
-    [buttonSelectors]: (element) => {
-        element.setAttribute('role', 'button');
-    },
-    [listSelectors]: (element) => {
-        element.setAttribute('role', 'list');
-    },
-    [listItemSelectors]: (element) => {
-        element.setAttribute('role', 'listitem');
-    },
-    [toolbarSelectors]: (element) => {
-        element.setAttribute('role', 'toolbar');
-    },
-    [tabListSelectors]: (element) => {
-        element.setAttribute('role', 'tablist');
-    },
-    [tabItemSelectors]: (element) => {
-        element.setAttribute('role', 'tab');
-    },
-    '#toast-container .toast': (element) => {
-        element.setAttribute('role', 'status');
-    },
-};
-
-/**
- * Apply accessibility rules to an element.
- * @param {Element} element Element to process.
- */
-function applyA11yRules(element) {
+function applyA11yRules(element: Element): void {
     try {
-        for (const [selector, rule] of Object.entries(a11yRules)) {
-            // Apply if the element directly matches the selector
-            if (element.matches(selector)) {
-                rule(element);
+        const hasChildren = element.childElementCount > 0;
+        const selfMatches = element.matches(anyA11ySelector);
+        if (!selfMatches && !hasChildren) {
+            return;
+        }
+
+        for (const [selector, role] of a11yRuleEntries) {
+            if (selfMatches && element.matches(selector)) {
+                element.setAttribute('role', role);
             }
-            // Apply the rule to descendants
-            element.querySelectorAll(selector).forEach(rule);
+            if (hasChildren) {
+                for (const descendant of element.querySelectorAll(selector)) {
+                    descendant.setAttribute('role', role);
+                }
+            }
         }
     } catch (error) {
         console.error('Error applying accessibility rules to element:', element, error);
     }
 }
 
-function setAccessibilityObserver() {
-    // Apply for existing elements
+function setAccessibilityObserver(): void {
     applyA11yRules(document.body);
 
-    // Setup observer for dynamic content
     const observer = new MutationObserver((mutationsList) => {
+        const seen = new Set<Element>();
         for (const mutation of mutationsList) {
-            if (mutation.type === 'childList') {
-                for (const addedNode of mutation.addedNodes) {
-                    if (addedNode instanceof Element && addedNode.nodeType === Node.ELEMENT_NODE) {
-                        applyA11yRules(addedNode);
-                    }
+            if (mutation.type !== 'childList') {
+                continue;
+            }
+            for (const addedNode of mutation.addedNodes) {
+                if (addedNode instanceof Element && !seen.has(addedNode)) {
+                    seen.add(addedNode);
+                    applyA11yRules(addedNode);
                 }
             }
         }
@@ -126,6 +110,6 @@ function setAccessibilityObserver() {
     });
 }
 
-export function initAccessibility() {
+export function initAccessibility(): void {
     setAccessibilityObserver();
 }

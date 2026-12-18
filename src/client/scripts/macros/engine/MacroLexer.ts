@@ -1,7 +1,6 @@
+import type { TokenType } from 'chevrotain';
 import { chevrotain } from '../../../lib.js';
 const { createToken, Lexer } = chevrotain;
-
-/** @typedef {import('chevrotain').TokenType} TokenType */
 
 
 /** Regex for lexer token matching (no anchors). */
@@ -298,101 +297,75 @@ const Def = {
     defaultMode: modes.plaintext,
 };
 
-/**
- * The singleton instance of the MacroLexer.
- *
- * @type {MacroLexer}
- */
-let instance;
-export { instance as MacroLexer };
+class MacroLexerImpl extends Lexer {
+    static #instance: MacroLexerImpl | undefined;
+    static get instance(): MacroLexerImpl {
+        MacroLexerImpl.#instance ??= new MacroLexerImpl();
+        return MacroLexerImpl.#instance;
+    }
 
-class MacroLexer extends Lexer {
-    /** @type {MacroLexer} */ static #instance;
-    /** @type {MacroLexer} */ static get instance() { return MacroLexer.#instance ?? (MacroLexer.#instance = new MacroLexer()); }
+    static readonly tokens = Tokens;
+    static readonly def = Def;
+    readonly tokens = Tokens;
+    readonly def = MacroLexerImpl.def;
 
-    // Define the tokens
-    /** @readonly */ static tokens = Tokens;
-    /** @readonly */ static def = Def;
-    /** @readonly */ tokens = Tokens;
-    /** @readonly */ def = MacroLexer.def;
-
-    /** @private */
     constructor() {
-        super(MacroLexer.def, {
+        super(MacroLexerImpl.def, {
             traceInitPerf: false,
         });
     }
 
-    test(input) {
+    test(input: string) {
         const result = this.tokenize(input);
         return {
             errors: result.errors,
             groups: result.groups,
-            tokens: result.tokens.map(({ tokenType, ...rest }) => ({ type: tokenType.name, ...rest, tokenType: tokenType })),
+            tokens: result.tokens.map(({ tokenType, ...rest }) => ({
+                type: tokenType.name,
+                ...rest,
+                tokenType,
+            })),
         };
     }
 }
 
-instance = MacroLexer.instance;
+export const MacroLexer = MacroLexerImpl.instance;
 
-/**
- * [Utility]
- * Set push mode on the token definition.
- * Can be used inside the token mode definition block.
- *
- * Marks the token to **enter** the following lexer mode.
- *
- * Optionally, you can specify the modes to exit when entering this mode.
- *
- * @param {TokenType} token - The token to modify
- * @param {string} mode - The mode to set
- * @param {object} [options={}] - Additional options
- * @param {string} [options.andExits] - The modes to exit when entering this mode
- * @returns {TokenType} The token again
- */
-function enter(token, mode, { andExits = undefined } = {}) {
-    if (!token) throw new Error('Token must not be undefined');
+function enter(token: TokenType, mode: string, { andExits }: { andExits?: string } = {}): TokenType {
+    if (!token) {
+        throw new Error('Token must not be undefined');
+    }
     if (enterModesMap.has(token.name) && enterModesMap.get(token.name) !== mode) {
-        throw new Error(`Token ${token.name} already is set to enter mode ${enterModesMap.get(token.name)}. The token definition are global, so they cannot be used to lead to different modes.`);
+        throw new Error(
+            `Token ${token.name} already is set to enter mode ${enterModesMap.get(token.name)}. The token definition are global, so they cannot be used to lead to different modes.`,
+        );
     }
 
-    if (andExits) exits(token, andExits);
+    if (andExits) {
+        exits(token, andExits);
+    }
 
     token.PUSH_MODE = mode;
     enterModesMap.set(token.name, mode);
     return token;
 }
 
-/**
- * [Utility]
- * Set pop mode on the token definition.
- * Can be used inside the token mode definition block.
- *
- * Marks the token to **exit** the following lexer mode.
- *
- * @param {TokenType} token - The token to modify
- * @param {string} mode - The mode to leave
- * @returns {TokenType} The token again
- */
-function exits(token, mode) {
-    if (!token) throw new Error('Token must not be undefined');
-    token.POP_MODE = !!mode; // Always set to true. We just use the mode here, so the linter thinks it was used. We just pass it in for clarity in the definition
+function exits(token: TokenType, mode: string): TokenType {
+    if (!token) {
+        throw new Error('Token must not be undefined');
+    }
+    token.POP_MODE = Boolean(mode);
     return token;
 }
 
-/**
- * [Utility]
- * Can be used inside the token mode definition block.
- *
- * Marks the token to to just be used/consumed, and not exit or enter a mode.
- *
- * @param {TokenType} token - The token to modify
- * @returns {TokenType} The token again
- */
-function using(token) {
-    if (!token) throw new Error('Token must not be undefined');
+function using(token: TokenType): TokenType {
+    if (!token) {
+        throw new Error('Token must not be undefined');
+    }
     if (enterModesMap.has(token.name)) {
-        throw new Error(`Token ${token.name} is already marked to enter a mode (${enterModesMap.get(token.name)}). The token definition are global, so they cannot be used to lead or stay differently.`);
+        throw new Error(
+            `Token ${token.name} is already marked to enter a mode (${enterModesMap.get(token.name)}). The token definition are global, so they cannot be used to lead or stay differently.`,
+        );
     }
     return token;
 }

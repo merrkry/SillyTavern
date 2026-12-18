@@ -6,6 +6,41 @@ import {
     lodash,
 } from '../lib.js';
 
+import { LruCache } from '../core/lru-cache.js';
+import {
+    countOccurrences,
+    deepMerge,
+    delay,
+    ensurePlainObject,
+    escapeHtml,
+    escapeRegex,
+    extractAllWords,
+    formatTime,
+    getStringHash,
+    getUniqueName,
+    humanFileSize,
+    incrementString,
+    isDataURL,
+    isDigitsOnly,
+    isObject,
+    isOdd,
+    isSubsetOf,
+    isUuid,
+    isValidUrl,
+    normalizeArray,
+    onlyUnique,
+    onlyUniqueJson,
+    parseStringArray,
+    regexFromString,
+    removeFromArray,
+    sanitizeSelector,
+    shuffle,
+    splitRecursive,
+    stringFormat,
+    stringToRange,
+    trimToEndSentence,
+    trimToStartSentence,
+} from '../core/text-utils.js';
 import { isFalseBoolean, isTrueBoolean } from '../core/variable-store.js';
 import { getContext } from './extensions.js';
 import { animation_duration, characters, getRequestHeaders, processDroppedFiles, this_chid, user_avatar } from '../script.js';
@@ -102,83 +137,40 @@ export const navigation_option = {
     previous: -1000,
 };
 
-/**
- * Determines if a value is an object.
- * @param {any} item The item to check.
- * @returns {boolean} True if the item is an object, false otherwise.
- */
-export function isObject(item) {
-    return (item && typeof item === 'object' && !Array.isArray(item));
-}
-
-/**
- * Merges properties of two objects. If the property is an object, it will be merged recursively.
- * @param {object} target The target object
- * @param {object} source The source object
- * @returns {object} Merged object
- */
-export function deepMerge(target, source) {
-    let output = Object.assign({}, target);
-    if (isObject(target) && isObject(source)) {
-        Object.keys(source).forEach(key => {
-            if (isObject(source[key])) {
-                if (!(key in target))
-                    Object.assign(output, { [key]: source[key] });
-                else
-                    output[key] = deepMerge(target[key], source[key]);
-            } else {
-                Object.assign(output, { [key]: source[key] });
-            }
-        });
-    }
-    return output;
-}
-
-/**
- * Ensures that the provided object is a plain object.
- * @param {object} obj Object to ensure is a plain object
- * @return {object} A plain object, or an empty object if the input is not an object.
- */
-export function ensurePlainObject(obj) {
-    if (typeof obj !== 'object' || obj === null || Array.isArray(obj)) {
-        return {};
-    }
-
-    return obj;
-}
-
-/**
- * Escapes text for safe HTML rendering.
- * @param {string?} str
- * @returns {string}
- */
-export function escapeHtml(str) {
-    return String(str ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-}
-
-/**
- * Make string safe for use as a CSS selector.
- * @param {string} str String to sanitize
- * @param {string} replacement Replacement for invalid characters
- * @returns {string} Sanitized string
- */
-export function sanitizeSelector(str, replacement = '_') {
-    return String(str).replace(/[^a-z0-9_-]/ig, replacement);
-}
-
-export function isValidUrl(value) {
-    try {
-        new URL(value);
-        return true;
-    } catch (_) {
-        return false;
-    }
-}
+export {
+    countOccurrences,
+    deepMerge,
+    delay,
+    ensurePlainObject,
+    escapeHtml,
+    escapeRegex,
+    extractAllWords,
+    formatTime,
+    getStringHash,
+    getUniqueName,
+    humanFileSize,
+    incrementString,
+    isDataURL,
+    isDigitsOnly,
+    isObject,
+    isOdd,
+    isSubsetOf,
+    isUuid,
+    isValidUrl,
+    normalizeArray,
+    onlyUnique,
+    onlyUniqueJson,
+    parseStringArray,
+    regexFromString,
+    removeFromArray,
+    sanitizeSelector,
+    shuffle,
+    splitRecursive,
+    stringFormat,
+    stringToRange,
+    trimToEndSentence,
+    trimToStartSentence,
+};
 
 /**
  * Checks if a URL is external to the current domain.
@@ -187,17 +179,6 @@ export function isValidUrl(value) {
  */
 export function isExternalUrl(url) {
     return (url.indexOf('://') > 0 || url.indexOf('//') === 0) && !url.startsWith(window.location.origin);
-}
-
-/**
- * Checks if a string is a valid UUID (version 1-5).
- * @param {string} value String to check
- * @returns {boolean} True if the string is a valid UUID, false otherwise.
- */
-export function isUuid(value) {
-    // Regular expression to match UUIDs
-    const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-    return uuidRegex.test(value);
 }
 
 /**
@@ -269,94 +250,6 @@ export function convertValueType(value, type) {
 }
 
 /**
- * Parses ranges like 10-20 or 10.
- * Range is inclusive. Start must be less than end.
- * Returns null if invalid.
- * @param {string} input The input string.
- * @param {number} min The minimum value.
- * @param {number} max The maximum value.
- * @returns {{ start: number, end: number }} The parsed range.
- */
-export function stringToRange(input, min, max) {
-    let start, end;
-
-    if (typeof input !== 'string') {
-        input = String(input);
-    }
-
-    if (input.includes('-')) {
-        const parts = input.split('-');
-        start = parts[0] ? parseInt(parts[0], 10) : NaN;
-        end = parts[1] ? parseInt(parts[1], 10) : NaN;
-    } else {
-        start = end = parseInt(input, 10);
-    }
-
-    if (isNaN(start) || isNaN(end) || start > end || start < min || end > max) {
-        return null;
-    }
-
-    return { start, end };
-}
-
-/**
- * Determines if a value is unique in an array.
- * @param {any} value Current value.
- * @param {number} index Current index.
- * @param {any} array The array being processed.
- * @returns {boolean} True if the value is unique, false otherwise.
- */
-export function onlyUnique(value, index, array) {
-    return array.indexOf(value) === index;
-}
-
-/**
- * Determines if a value is unique in an array of objects.
- * @param {any} value Current value.
- * @param {number} index Current index.
- * @param {any[]} array The array being processed.
- * @returns {boolean} True if the value is unique, false otherwise.
- */
-export function onlyUniqueJson(value, index, array) {
-    return array.map(v => JSON.stringify(v)).indexOf(JSON.stringify(value)) === index;
-}
-
-/**
- * Removes the first occurrence of a specified item from an array
- *
- * @param {*[]} array - The array from which to remove the item
- * @param {*} item - The item to remove from the array
- * @returns {boolean} - Returns true if the item was successfully removed, false otherwise.
- */
-export function removeFromArray(array, item) {
-    const index = array.indexOf(item);
-    if (index === -1) return false;
-    array.splice(index, 1);
-    return true;
-}
-
-/**
- * Normalizes an array by removing duplicates, trimming strings, and filtering out empty values.
- * @param {any[]} arr - The array to normalize.
- * @returns {any[]} The normalized array.
- */
-export function normalizeArray(arr) {
-    return [...new Set((arr ?? []).map(s => typeof s === 'string' ? s.trim() : s).filter(Boolean))];
-}
-
-/**
- * Checks if a string only contains digits.
- * @param {string} str The string to check.
- * @returns {boolean} True if the string only contains digits, false otherwise.
- * @example
- * isDigitsOnly('123'); // true
- * isDigitsOnly('abc'); // false
- */
-export function isDigitsOnly(str) {
-    return /^\d+$/.test(str);
-}
-
-/**
  * Gets a drag delay for sortable elements. This is to prevent accidental drags when scrolling.
  * @returns {number} The delay in milliseconds. 50ms for desktop, 750ms for mobile.
  */
@@ -373,28 +266,6 @@ export async function bufferToBase64(buffer) {
     });
     // remove the `data:...;base64,` part from the start
     return base64url.slice(base64url.indexOf(',') + 1);
-}
-
-/**
- * Rearranges an array in a random order.
- * @param {any[]} array The array to shuffle.
- * @returns {any[]} The shuffled array.
- * @example
- * shuffle([1, 2, 3]); // [2, 3, 1]
- */
-export function shuffle(array) {
-    let currentIndex = array.length,
-        randomIndex;
-
-    while (currentIndex != 0) {
-        randomIndex = Math.floor(Math.random() * currentIndex);
-        currentIndex--;
-        [array[currentIndex], array[randomIndex]] = [
-            array[randomIndex],
-            array[currentIndex],
-        ];
-    }
-    return array;
 }
 
 /**
@@ -508,35 +379,6 @@ export async function parseJsonFile(file) {
         fileReader.onload = event => resolve(JSON.parse(String(event.target.result)));
         fileReader.onerror = error => reject(error);
     });
-}
-
-/**
- * Calculates a hash code for a string.
- * cyrb53 (c) 2018 bryc ({@link https://github.com/bryc/code/blob/master/jshash/experimental/cyrb53.js|github.com/bryc})
- * License: Public domain (or MIT if needed). Attribution appreciated.
- * A fast and simple 53-bit string hash function with decent collision resistance.
- * Largely inspired by MurmurHash2/3, but with a focus on speed/simplicity.
- * @param {string} str The string to hash.
- * @param {number} [seed=0] The seed to use for the hash.
- * @returns {number} The hash code.
- */
-export function getStringHash(str, seed = 0) {
-    if (typeof str !== 'string') {
-        return 0;
-    }
-
-    let h1 = 0xdeadbeef ^ seed,
-        h2 = 0x41c6ce57 ^ seed;
-    for (let i = 0, ch; i < str.length; i++) {
-        ch = str.charCodeAt(i);
-        h1 = Math.imul(h1 ^ ch, 2654435761);
-        h2 = Math.imul(h2 ^ ch, 1597334677);
-    }
-
-    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
-    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-
-    return 4294967296 * (2097151 & h2) + (h1 >>> 0);
 }
 
 /**
@@ -688,81 +530,6 @@ export function isElementInViewport(el) {
 }
 
 /**
- * Returns a name that is unique among the names that exist.
- * @param {string} baseName The name to check.
- * @param {{ (name: string): boolean; }} exists Function to check if name exists.
- * @param {Object} [options] The options.
- * @param {((baseName: string, i: number) => string)|null} [options.nameBuilder=null] Function to build the name.
- *        Starts with the index provided by `startIndex` (default is 0). If not provided, uses `baseName` for index 0 and "${baseName} (${i})" for higher indices.
- * @param {number} [options.maxTries=1000] The maximum number of tries to find a unique name. Default is 1000.
- * @param {number} [options.startIndex=0] The index to start with when building the name. Default is 0.
- * @returns {string|null} A unique name. Null if no unique name could be found in `maxTries`.
- */
-export function getUniqueName(baseName, exists, { nameBuilder = null, maxTries = 1000, startIndex = 0 } = {}) {
-    nameBuilder ??= (baseName, i) => i === 0 ? baseName : `${baseName} (${i})`;
-    let i = startIndex;
-    let name;
-    while (i < maxTries + startIndex) {
-        name = nameBuilder(baseName, i);
-        if (!exists(name)) {
-            return name;
-        }
-        i++;
-    }
-    return null;
-}
-
-/**
- * Returns a promise that resolves after the specified number of milliseconds.
- * @param {number} ms The number of milliseconds to wait.
- * @returns {Promise<void>} A promise that resolves after the specified number of milliseconds.
- */
-export function delay(ms) {
-    return new Promise((res) => setTimeout(res, ms));
-}
-
-/**
- * Checks if an array is a subset of another array.
- * @param {any[]} a Array A
- * @param {any[]} b Array B
- * @returns {boolean} True if B is a subset of A, false otherwise.
- */
-export function isSubsetOf(a, b) {
-    return (Array.isArray(a) && Array.isArray(b)) ? b.every(val => a.includes(val)) : false;
-}
-
-/**
- * Increments the trailing number in a string.
- * @param {string} str The string to process.
- * @returns {string} The string with the trailing number incremented by 1.
- * @example
- * incrementString('Hello, world! 1'); // 'Hello, world! 2'
- */
-export function incrementString(str) {
-    // Find the trailing number or it will match the empty string
-    const count = str.match(/\d*$/);
-
-    // Take the substring up until where the integer was matched
-    // Concatenate it to the matched count incremented by 1
-    return str.substring(0, count.index) + (Number(count[0]) + 1);
-}
-
-/**
- * Formats a string using the specified arguments.
- * @param {string} format The format string.
- * @returns {string} The formatted string.
- * @example
- * stringFormat('Hello, {0}!', 'world'); // 'Hello, world!'
- */
-export function stringFormat(format: string, ...args: any[]) {
-    return format.replace(/{(\d+)}/g, function (match, number) {
-        return typeof args[number] != 'undefined'
-            ? args[number]
-            : match;
-    });
-}
-
-/**
  * Save the caret position in a contenteditable element.
  * @param {Element} element The element to save the caret position of.
  * @returns {{ start: number, end: number }} An object with the start and end offsets of the caret.
@@ -872,168 +639,7 @@ export function trimSpaces(input) {
     return power_user.trim_spaces ? input.trim() : input;
 }
 
-/**
- * Trims a string to the end of a nearest sentence.
- * @param {string} input The string to trim.
- * @returns {string} The trimmed string.
- * @example
- * trimToEndSentence('Hello, world! I am from'); // 'Hello, world!'
- */
-export function trimToEndSentence(input: string) {
-    if (!input) {
-        return '';
-    }
-
-    const isEmoji = x => /(\p{Emoji_Presentation}|\p{Extended_Pictographic})/gu.test(x);
-    const punctuation = new Set(['.', '!', '?', '*', '"', ')', '}', '`', ']', '$', '。', '！', '？', '”', '）', '】', '’', '」', '_']); // extend this as you see fit
-    let last = -1;
-
-    const characters = Array.from(input);
-    for (let i = characters.length - 1; i >= 0; i--) {
-        const char = characters[i];
-        const emoji = isEmoji(char);
-
-        if (punctuation.has(char) || emoji) {
-            if (!emoji && i > 0 && /[\s\n]/.test(characters[i - 1])) {
-                last = i - 1;
-            } else {
-                last = i;
-            }
-            break;
-        }
-    }
-
-    if (last === -1) {
-        return input.trimEnd();
-    }
-
-    return characters.slice(0, last + 1).join('').trimEnd();
-}
-
-export function trimToStartSentence(input) {
-    if (!input) {
-        return '';
-    }
-
-    let p1 = input.indexOf('.');
-    let p2 = input.indexOf('!');
-    let p3 = input.indexOf('?');
-    let p4 = input.indexOf('\n');
-    let first = p1;
-    let skip1 = false;
-    if (p2 > 0 && p2 < first) { first = p2; }
-    if (p3 > 0 && p3 < first) { first = p3; }
-    if (p4 > 0 && p4 < first) { first = p4; skip1 = true; }
-    if (first > 0) {
-        if (skip1) {
-            return input.substring(first + 1);
-        } else {
-            return input.substring(first + 2);
-        }
-    }
-    return input;
-}
-
-/**
- * Format bytes as human-readable text.
- *
- * @param bytes Number of bytes.
- * @param si True to use metric (SI) units, aka powers of 1000. False to use
- *           binary (IEC), aka powers of 1024.
- * @param dp Number of decimal places to display.
- *
- * @return Formatted string.
- */
-export function humanFileSize(bytes, si = false, dp = 1) {
-    const thresh = si ? 1000 : 1024;
-
-    if (Math.abs(bytes) < thresh) {
-        return bytes + ' B';
-    }
-
-    const units = si
-        ? ['kB', 'MB', 'GB', 'TB', 'PB', 'EB', 'ZB', 'YB']
-        : ['KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB', 'ZiB', 'YiB'];
-    let u = -1;
-    const r = 10 ** dp;
-
-    do {
-        bytes /= thresh;
-        ++u;
-    } while (Math.round(Math.abs(bytes) * r) / r >= thresh && u < units.length - 1);
-
-
-    return bytes.toFixed(dp) + ' ' + units[u];
-}
-
-/**
- * Formats time in seconds to MM:SS format
- * @param {number} seconds - Time in seconds
- * @returns {string} Formatted time string
- */
-export function formatTime(seconds) {
-    if (!isFinite(seconds) || isNaN(seconds)) {
-        return '0:00';
-    }
-
-    const minutes = Math.floor(seconds / 60);
-    const secs = Math.floor(seconds % 60);
-    return `${minutes}:${secs.toString().padStart(2, '0')}`;
-}
-
-/**
- * Counts the number of occurrences of a character in a string.
- * @param {string} string The string to count occurrences in.
- * @param {string} character The character to count occurrences of.
- * @returns {number} The number of occurrences of the character in the string.
- * @example
- * countOccurrences('Hello, world!', 'l'); // 3
- * countOccurrences('Hello, world!', 'x'); // 0
- */
-export function countOccurrences(string, character) {
-    let count = 0;
-
-    for (let i = 0; i < string.length; i++) {
-        if (string.substring(i, i + character.length) === character) {
-            count++;
-        }
-    }
-
-    return count;
-}
-
 export { isFalseBoolean, isTrueBoolean };
-
-/**
- * Parses an array either as a comma-separated string or as a JSON array.
- * @param {string} value String to parse
- * @returns {string[]} The parsed array.
- */
-export function parseStringArray(value) {
-    if (!value || typeof value !== 'string') return [];
-
-    try {
-        const parsedValue = JSON.parse(value);
-        if (!Array.isArray(parsedValue)) {
-            throw new Error('Not an array');
-        }
-        return parsedValue.map(x => String(x));
-    } catch (e) {
-        return value.split(',').map(x => x.trim()).filter(x => x);
-    }
-}
-
-/**
- * Checks if a number is odd.
- * @param {number} number The number to check.
- * @returns {boolean} True if the number is odd, false otherwise.
- * @example
- * isOdd(3); // true
- * isOdd(4); // false
- */
-export function isOdd(number) {
-    return number % 2 !== 0;
-}
 
 /**
  * Compare two moment objects for sorting.
@@ -1051,7 +657,7 @@ export function sortMoments(a, b) {
     }
 }
 
-const dateCache = new Map();
+const dateCache = new LruCache<any, any>(2000);
 
 /**
  * Cached version of moment() to avoid re-parsing the same date strings.
@@ -1060,8 +666,9 @@ const dateCache = new Map();
  * @returns {import('moment').Moment} Moment object
  */
 export function timestampToMoment(timestamp) {
-    if (dateCache.has(timestamp)) {
-        return dateCache.get(timestamp);
+    const cached = dateCache.get(timestamp);
+    if (cached !== undefined) {
+        return cached;
     }
 
     const iso8601 = parseTimestamp(timestamp);
@@ -1127,61 +734,6 @@ function parseTimestamp(timestamp) {
     }
 
     return;
-}
-
-/** Split string to parts no more than length in size.
- * @param {string} input The string to split.
- * @param {number} length The maximum length of each part.
- * @param {string[]} delimiters The delimiters to use when splitting the string.
- * @returns {string[]} The split string.
- * @example
- * splitRecursive('Hello, world!', 3); // ['Hel', 'lo,', 'wor', 'ld!']
-*/
-export function splitRecursive(input, length, delimiters = ['\n\n', '\n', ' ', '']) {
-    // Invalid length
-    if (length <= 0) {
-        return [input];
-    }
-
-    const delim = delimiters[0] ?? '';
-    const parts = input.split(delim);
-
-    const flatParts = parts.flatMap(p => {
-        if (p.length < length) return p;
-        return splitRecursive(p, length, delimiters.slice(1));
-    });
-
-    // Merge short chunks
-    const result = [];
-    let currentChunk = '';
-    for (let i = 0; i < flatParts.length;) {
-        currentChunk = flatParts[i];
-        let j = i + 1;
-        while (j < flatParts.length) {
-            const nextChunk = flatParts[j];
-            if (currentChunk.length + nextChunk.length + delim.length <= length) {
-                currentChunk += delim + nextChunk;
-            } else {
-                break;
-            }
-            j++;
-        }
-        i = j;
-        result.push(currentChunk);
-    }
-    return result;
-}
-
-/**
- * Checks if a string is a valid data URL.
- * @param {string} str The string to check.
- * @returns {boolean} True if the string is a valid data URL, false otherwise.
- * @example
- * isDataURL('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAUA...'); // true
- */
-export function isDataURL(str) {
-    const regex = /^data:([a-z]+\/[a-z0-9-+.]+(;[a-z-]+=[a-z0-9-]+)*;?)?(base64)?,([a-z0-9!$&',()*+;=\-_%.~:@/?#]+)?$/i;
-    return typeof str === 'string' && regex.test(str);
 }
 
 /**
@@ -1337,54 +889,6 @@ export function getCharaFilename(chid = null, { manualAvatarKey = null } = {}) {
  * @example
  * extractAllWords('Hello, world!'); // ['hello', 'world']
  */
-export function extractAllWords(value) {
-    const words = [];
-
-    if (!value) {
-        return words;
-    }
-
-    const matches = value.matchAll(/\b\w+\b/gim);
-    for (let match of matches) {
-        words.push(match[0].toLowerCase());
-    }
-    return words;
-}
-
-/**
- * Escapes a string for use in a regular expression.
- * @param {string} string The string to escape.
- * @returns {string} The escaped string.
- * @example
- * escapeRegex('^Hello$'); // '\\^Hello\\$'
- */
-export function escapeRegex(string) {
-    return string.replace(/[/\-\\^$*+?.()|[\]{}]/g, '\\$&');
-}
-
-/**
- * Instantiates a regular expression from a string.
- * @param {string} input The input string.
- * @returns {RegExp} The regular expression instance.
- * @copyright Originally from: https://github.com/IonicaBizau/regex-parser.js/blob/master/lib/index.js
- */
-export function regexFromString(input) {
-    try {
-        // Parse input
-        var m = input.match(/(\/?)(.+)\1([a-z]*)/i);
-
-        // Invalid flags
-        if (m[3] && !/^(?!.*?(.).*?\1)[gmixXsuUAJ]+$/.test(m[3])) {
-            return RegExp(input);
-        }
-
-        // Create the regular expression
-        return new RegExp(m[2], m[3]);
-    } catch {
-        return;
-    }
-}
-
 export class Stopwatch {
     interval: number;
     lastAction: number;

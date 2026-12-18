@@ -1,27 +1,40 @@
+interface ShowdownGlobals {
+    gHtmlSpans: string[];
+    converter: {
+        _dispatch: (eventName: string, text: string, options: unknown, globals: ShowdownGlobals) => string;
+    };
+}
+
+interface ShowdownLike {
+    subParser: (name: string, fn: (text: string, options: unknown, globals: ShowdownGlobals) => string) => void;
+}
+
+const HASH_SPAN_REGEX = /¨C(\d+)C/;
+
 /**
- * Patches showdown to unrestrictedly unhash HTML spans.
- * @param {import('showdown')} showdown The showdown object to patch
+ * Patches showdown to unrestrictedly unhash HTML spans without deprecated `RegExp.$1`.
  */
-export function addShowdownPatch(showdown) {
-    showdown.subParser('unhashHTMLSpans', function (text, options, globals) {
-        'use strict';
-        text = globals.converter._dispatch('unhashHTMLSpans.before', text, options, globals);
+export function addShowdownPatch(showdown: ShowdownLike): void {
+    showdown.subParser('unhashHTMLSpans', (inputText, options, globals) => {
+        let text = globals.converter._dispatch('unhashHTMLSpans.before', inputText, options, globals);
 
-        for (var i = 0; i < globals.gHtmlSpans.length; ++i) {
-            var repText = globals.gHtmlSpans[i],
-                // limiter to prevent infinite loop (assume 10 as limit for recurse)
-                limit = 0;
+        for (let i = 0; i < globals.gHtmlSpans.length; ++i) {
+            let repText = globals.gHtmlSpans[i] ?? '';
+            let limit = 0;
 
-            while (/¨C(\d+)C/.test(repText)) {
-                var num = RegExp.$1;
-                repText = repText.replace('¨C' + num + 'C', globals.gHtmlSpans[num]);
+            let match = HASH_SPAN_REGEX.exec(repText);
+            while (match) {
+                const numStr = match[1] ?? '';
+                const replacement = globals.gHtmlSpans[Number(numStr)] ?? '';
+                repText = repText.replace(`¨C${numStr}C`, replacement);
                 if (limit === 10000) {
                     console.error('maximum nesting of 10000 spans reached!!!');
                     break;
                 }
                 ++limit;
+                match = HASH_SPAN_REGEX.exec(repText);
             }
-            text = text.replace('¨C' + i + 'C', repText);
+            text = text.replace(`¨C${i}C`, repText);
         }
 
         text = globals.converter._dispatch('unhashHTMLSpans.after', text, options, globals);

@@ -1,24 +1,15 @@
+import type { CstNode, ILexingError, IRecognitionException } from 'chevrotain';
 import { chevrotain } from '../../../lib.js';
 import { MacroLexer } from './MacroLexer.js';
 
 const { CstParser } = chevrotain;
 
-/** @typedef {import('chevrotain').TokenType} TokenType */
-/** @typedef {import('chevrotain').CstNode} CstNode */
-/** @typedef {import('chevrotain').ILexingError} ILexingError */
-/** @typedef {import('chevrotain').IRecognitionException} IRecognitionException */
-
-/**
- * The singleton instance of the MacroParser.
- *
- * @type {MacroParser}
- */
-let instance;
-export { instance as MacroParser };
-
-class MacroParser extends CstParser {
-    /** @type {MacroParser} */ static #instance;
-    /** @type {MacroParser} */ static get instance() { return MacroParser.#instance ?? (MacroParser.#instance = new MacroParser()); }
+class MacroParserImpl extends CstParser {
+    static #instance: MacroParserImpl | undefined;
+    static get instance(): MacroParserImpl {
+        MacroParserImpl.#instance ??= new MacroParserImpl();
+        return MacroParserImpl.#instance;
+    }
 
     document: any;
     macro: any;
@@ -196,13 +187,12 @@ class MacroParser extends CstParser {
         this.performSelfAnalysis();
     }
 
-    /**
-     * Parses a document into a CST.
-     *
-     * @param {string} input
-     * @returns {{ cst: CstNode|null, errors: ({ message: string }|ILexingError|IRecognitionException)[] , lexingErrors: ILexingError[], parserErrors: IRecognitionException[] }}
-     */
-    parseDocument(input) {
+    parseDocument(input: string): {
+        cst: CstNode | null;
+        errors: Array<{ message: string } | ILexingError | IRecognitionException>;
+        lexingErrors: ILexingError[];
+        parserErrors: IRecognitionException[];
+    } {
         if (!input) {
             return { cst: null, errors: [{ message: 'Input is empty' }], lexingErrors: [], parserErrors: [] };
         }
@@ -210,28 +200,24 @@ class MacroParser extends CstParser {
         const lexingResult = MacroLexer.tokenize(input);
 
         this.input = lexingResult.tokens;
-        const cst = this.document();
+        const cst = this.document() as CstNode;
 
-        const errors = [
-            ...lexingResult.errors,
-            ...this.errors,
-        ];
+        const errors = [...lexingResult.errors, ...this.errors];
 
         return { cst, errors, lexingErrors: lexingResult.errors, parserErrors: this.errors };
     }
 
-    test(input) {
+    test(input: string) {
         const lexingResult = MacroLexer.tokenize(input);
         // "input" is a setter which will reset the parser's state.
         this.input = lexingResult.tokens;
-        const cst = this.macro();
+        const cst = this.macro() as CstNode;
 
-        // For testing purposes we need to actually persist the error messages in the object,
-        // otherwise the test cases cannot read those, as they don't have access to the exception object type.
-        const errors = this.errors.map(x => ({ message: x.message, ...x, stack: x.stack }));
+        // Persist non-enumerable message/stack properties onto plain objects for Playwright serialization.
+        const errors = this.errors.map((x) => ({ ...x, message: x.message, stack: x.stack }));
 
-        return { cst, errors: errors };
+        return { cst, errors };
     }
 }
 
-instance = MacroParser.instance;
+export const MacroParser = MacroParserImpl.instance;

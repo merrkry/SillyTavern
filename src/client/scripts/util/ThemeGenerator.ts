@@ -6,34 +6,29 @@
 
 // ===== sRGB <-> Linear RGB <-> Oklch conversions =====
 
-/**
- * Converts an sRGB component [0,255] to linear RGB [0,1].
- * @param {number} c sRGB component (0–255)
- * @returns {number} Linear RGB value (0–1)
- */
-function srgbToLinear(c) {
-    c /= 255;
-    return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+export interface RgbColor {
+    r: number;
+    g: number;
+    b: number;
 }
 
-/**
- * Converts a linear RGB component [0,1] to sRGB [0,255].
- * @param {number} c Linear RGB value (0–1)
- * @returns {number} sRGB component (0–255), clamped
- */
-function linearToSrgb(c) {
-    const v = c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+export interface OklchColor {
+    L: number;
+    C: number;
+    h: number;
+}
+
+function srgbToLinear(component: number): number {
+    const c = component / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+}
+
+function linearToSrgb(c: number): number {
+    const v = c <= 0.0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - 0.055;
     return Math.round(Math.min(255, Math.max(0, v * 255)));
 }
 
-/**
- * Converts sRGB {r,g,b} (0–255 each) to Oklch {L, C, h}.
- * @param {number} r Red (0–255)
- * @param {number} g Green (0–255)
- * @param {number} b Blue (0–255)
- * @returns {{L: number, C: number, h: number}} Oklch color (h in radians)
- */
-function srgbToOklch(r, g, b) {
+function srgbToOklch(r: number, g: number, b: number): OklchColor {
     const lr = srgbToLinear(r);
     const lg = srgbToLinear(g);
     const lb = srgbToLinear(b);
@@ -52,14 +47,7 @@ function srgbToOklch(r, g, b) {
     };
 }
 
-/**
- * Converts Oklch {L, C, h} to sRGB {r, g, b} (0–255 each).
- * @param {number} L Lightness (0–1)
- * @param {number} C Chroma
- * @param {number} h Hue (radians)
- * @returns {{r: number, g: number, b: number}} sRGB color
- */
-function oklchToSrgb(L, C, h) {
+function oklchToSrgb(L: number, C: number, h: number): RgbColor {
     const a = C * Math.cos(h);
     const b = C * Math.sin(h);
 
@@ -78,26 +66,11 @@ function oklchToSrgb(L, C, h) {
     };
 }
 
-// ===== Relative luminance & contrast ratio (WCAG) =====
-
-/**
- * Calculates the relative luminance of an sRGB color (WCAG 2.x definition).
- * @param {number} r Red (0–255)
- * @param {number} g Green (0–255)
- * @param {number} b Blue (0–255)
- * @returns {number} Relative luminance (0–1)
- */
-function relativeLuminance(r, g, b) {
+function relativeLuminance(r: number, g: number, b: number): number {
     return 0.2126 * srgbToLinear(r) + 0.7152 * srgbToLinear(g) + 0.0722 * srgbToLinear(b);
 }
 
-/**
- * Calculates WCAG contrast ratio between two colors.
- * @param {{r: number, g: number, b: number}} c1 First color
- * @param {{r: number, g: number, b: number}} c2 Second color
- * @returns {number} Contrast ratio (1–21)
- */
-function contrastRatio(c1, c2) {
+function contrastRatio(c1: RgbColor, c2: RgbColor): number {
     const l1 = relativeLuminance(c1.r, c1.g, c1.b);
     const l2 = relativeLuminance(c2.r, c2.g, c2.b);
     const lighter = Math.max(l1, l2);
@@ -105,16 +78,7 @@ function contrastRatio(c1, c2) {
     return (lighter + 0.05) / (darker + 0.05);
 }
 
-// ===== Dominant color extraction =====
-
-/**
- * Extracts the dominant vivid color from an image element.
- * Uses chroma-weighted averaging in Oklch space to prefer vivid colors
- * over the muddy averages that simple mean-RGB produces.
- * @param {HTMLImageElement} imgEl Image element to sample
- * @returns {{r: number, g: number, b: number}} Dominant vivid RGB color
- */
-export function extractDominantColor(imgEl) {
+export function extractDominantColor(imgEl: HTMLImageElement): RgbColor {
     const canvas = document.createElement('canvas');
     const context = canvas.getContext('2d');
 
@@ -122,31 +86,33 @@ export function extractDominantColor(imgEl) {
         return { r: 128, g: 128, b: 128 };
     }
 
-    // Sample at reduced resolution for performance
     const maxDim = 150;
     const scale = Math.min(1, maxDim / Math.max(imgEl.naturalWidth, imgEl.naturalHeight));
-    const width = canvas.width = Math.floor(imgEl.naturalWidth * scale);
-    const height = canvas.height = Math.floor(imgEl.naturalHeight * scale);
+    const width = Math.floor(imgEl.naturalWidth * scale);
+    const height = Math.floor(imgEl.naturalHeight * scale);
+    canvas.width = width;
+    canvas.height = height;
     context.drawImage(imgEl, 0, 0, width, height);
 
-    let data;
+    let data: Uint8ClampedArray;
     try {
         data = context.getImageData(0, 0, width, height).data;
     } catch {
         return { r: 128, g: 128, b: 128 };
     }
 
-    // Collect pixel samples in Oklch space
-    const step = 4; // sample every 4th pixel for speed
-    /** @type {{L: number, C: number, h: number}[]} */
-    const pixels = [];
+    const step = 4;
+    const pixels: OklchColor[] = [];
 
     for (let i = 0; i < data.length; i += 4 * step) {
-        const pr = data[i], pg = data[i + 1], pb = data[i + 2], alpha = data[i + 3];
-        if (alpha < 128) continue; // skip transparent pixels
-
-        const lch = srgbToOklch(pr, pg, pb);
-        pixels.push(lch);
+        const pr = data[i] ?? 0;
+        const pg = data[i + 1] ?? 0;
+        const pb = data[i + 2] ?? 0;
+        const alpha = data[i + 3] ?? 0;
+        if (alpha < 128) {
+            continue;
+        }
+        pixels.push(srgbToOklch(pr, pg, pb));
     }
 
     if (pixels.length === 0) {
@@ -190,7 +156,15 @@ export function extractDominantColor(imgEl) {
  * @param {boolean} preferLight Whether to push lighter or darker
  * @returns {{L: number, C: number, h: number}} Adjusted Oklch color
  */
-function ensureContrast(L, C, h, refRgb, minContrast, preferLight) {
+function ensureContrast(
+    initialL: number,
+    C: number,
+    h: number,
+    refRgb: RgbColor,
+    minContrast: number,
+    preferLight: boolean,
+): OklchColor {
+    let L = initialL;
     const direction = preferLight ? 0.02 : -0.02;
 
     for (let i = 0; i < 50; i++) {
@@ -204,25 +178,11 @@ function ensureContrast(L, C, h, refRgb, minContrast, preferLight) {
     return { L, C, h };
 }
 
-/**
- * Formats an RGB color as an RGBA string.
- * @param {{r: number, g: number, b: number}} rgb RGB color
- * @param {number} [alpha=1] Alpha value
- * @returns {string} RGBA color string
- */
-function rgbaString(rgb, alpha = 1) {
+function rgbaString(rgb: RgbColor, alpha = 1): string {
     return `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${alpha})`;
 }
 
-/**
- * Generates a complete theme color palette from a dominant background color.
- * Uses color theory (complementary, analogous, triadic relationships) in Oklch space
- * with accessibility contrast checking.
- *
- * @param {{r: number, g: number, b: number}} dominantRgb The dominant image color
- * @returns {Partial<Theme>} Theme color properties ready to merge into a theme object
- */
-export function generateThemePalette(dominantRgb) {
+export function generateThemePalette(dominantRgb: RgbColor) {
     const base = srgbToOklch(dominantRgb.r, dominantRgb.g, dominantRgb.b);
 
     // Determine if the background is dark or light
@@ -304,11 +264,9 @@ export function generateThemePalette(dominantRgb) {
  * @param {string} bgUrl The background image URL
  * @returns {string} A cleaned-up name suitable for a theme name
  */
-export function deriveBackgroundName(bgUrl) {
-    // Extract filename from URL path
+export function deriveBackgroundName(bgUrl: string): string {
     let name = bgUrl.split('/').pop() || 'background';
-    // Remove query strings
-    name = name.split('?')[0];
+    name = name.split('?')[0] ?? name;
     // URL-decode
     try {
         name = decodeURIComponent(name);

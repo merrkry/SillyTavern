@@ -140,14 +140,22 @@ export const MacroFlagDefinitions = new Map([
  *
  * @type {Set<string>}
  */
-export const ValidFlagSymbols = new Set(Object.values(MacroFlagType));
+export interface MacroFlags {
+    immediate: boolean;
+    delayed: boolean;
+    reevaluate: boolean;
+    filter: boolean;
+    closingBlock: boolean;
+    preserveWhitespace: boolean;
+    raw: string[];
+}
+
+export const ValidFlagSymbols: Set<string> = new Set(Object.values(MacroFlagType));
 
 /**
  * Creates a default MacroFlags object with all flags set to false.
- *
- * @returns {MacroFlags}
  */
-export function createEmptyFlags() {
+export function createEmptyFlags(): MacroFlags {
     return {
         immediate: false,
         delayed: false,
@@ -161,11 +169,8 @@ export function createEmptyFlags() {
 
 /**
  * Parses an array of flag symbols into a MacroFlags object.
- *
- * @param {string[]} flagSymbols - Array of flag symbol strings (e.g., ['!', '?']).
- * @returns {MacroFlags}
  */
-export function parseFlags(flagSymbols) {
+export function parseFlags(flagSymbols: readonly string[]): MacroFlags {
     const flags = createEmptyFlags();
 
     for (const symbol of flagSymbols) {
@@ -203,26 +208,14 @@ export function parseFlags(flagSymbols) {
  * @param {MacroFlags} flags - The flags object to check.
  * @returns {boolean} True if at least one flag is set.
  */
-export function hasAnyFlag(flags) {
+export function hasAnyFlag(flags: MacroFlags): boolean {
     return flags.raw.length > 0;
 }
 
-/**
- * Gets the flag definition for a given symbol.
- *
- * @param {string} symbol - The flag symbol (e.g., '!').
- * @returns {MacroFlagDefinition|undefined}
- */
-export function getFlagDefinition(symbol) {
-    return MacroFlagDefinitions.get(symbol);
+export function getFlagDefinition(symbol: string) {
+    return MacroFlagDefinitions.get(symbol as (typeof MacroFlagType)[keyof typeof MacroFlagType]);
 }
 
-/**
- * Checks if a given symbol is a valid macro flag.
- *
- * @param {string} symbol - The symbol to check.
- * @returns {boolean}
- */
-export function isValidFlag(symbol) {
+export function isValidFlag(symbol: string): boolean {
     return ValidFlagSymbols.has(symbol);
 }
