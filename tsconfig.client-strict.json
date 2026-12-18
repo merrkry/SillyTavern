@@ -1,0 +1,30 @@
+{
+  "compilerOptions": {
+    "target": "ES2024",
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "noEmit": true,
+    "strict": true,
+    "noImplicitAny": true,
+    "strictNullChecks": true,
+    "noImplicitThis": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "esModuleInterop": true,
+    "allowSyntheticDefaultImports": true,
+    "isolatedModules": true,
+    "types": ["jquery"]
+  },
+  "include": [
+    "src/shared/**/*.ts",
+    "src/client/core/**/*.ts",
+    "src/client/core/**/*.d.ts",
+    "src/client/scripts/instruct-mode.ts",
+    "src/client/scripts/textgen-settings.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "dist"
+  ]
+}

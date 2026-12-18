@@ -15,11 +15,7 @@ export const default_instruct_settings: Record<string, any> = Object.freeze({
     macro: false,
 });
 
-export function formatInstructModePrompt(
-    _name?: string,
-    _isImpersonate?: boolean,
-    prompt = '',
-): string {
+export function formatInstructModePrompt(_name?: string, _isImpersonate?: boolean, prompt = ''): string {
     return String(prompt ?? '');
 }
 

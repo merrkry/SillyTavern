@@ -4,7 +4,7 @@ WORKDIR /home/node/app
 
 RUN corepack enable && corepack prepare pnpm@12.14.0 --activate
 
-COPY package.json pnpm-lock.yaml ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile
 
 COPY . ./
@@ -22,7 +22,7 @@ RUN chown node:node ${APP_HOME}
 
 ENV NODE_ENV=production
 
-COPY --chown=node:node package.json pnpm-lock.yaml ./
+COPY --chown=node:node package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN pnpm install --frozen-lockfile --prod && pnpm store prune
 
 COPY --chown=node:node --from=builder /home/node/app/dist ./dist
