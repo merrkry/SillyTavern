@@ -28,6 +28,7 @@
     "src/client/scripts/f-localStorage.ts",
     "src/client/scripts/instruct-mode.ts",
     "src/client/scripts/request-compression.ts",
+    "src/client/scripts/samplerSelect.ts",
     "src/client/scripts/setting-search.ts",
     "src/client/scripts/textgen-settings.ts",
     "src/client/scripts/macros/engine/MacroEnv.types.ts",
