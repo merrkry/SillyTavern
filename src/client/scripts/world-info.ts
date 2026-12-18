@@ -1,7 +1,18 @@
 import { Fuse } from '../lib.js';
 import {
+    DEFAULT_WEIGHT,
+    defaultGlobalScanData,
+    filterWorldInfoInclusionGroups,
+    MAX_SCAN_DEPTH,
+    parseWorldInfoDecorators as parseDecorators,
+    SCAN_STATE,
+    type ScanState,
+    type TimedWorldInfoMetadataHost,
+    WorldInfoBuffer,
+    WorldInfoTimedEffects,
+} from '../core/world-info-engine.js';
+import {
     isValidDelimitedRegex,
-    matchWorldInfoKey,
     parseDelimitedRegex,
 } from '../core/world-info-matcher.js';
 
@@ -42,27 +53,7 @@ export const world_info_logic = {
     AND_ALL: 3,
 };
 
-/**
- * @enum {number} Possible states of the WI evaluation
- */
-export const scan_state = {
-    /**
-     * The scan will be stopped.
-     */
-    NONE: 0,
-    /**
-     * Initial state.
-     */
-    INITIAL: 1,
-    /**
-     * The scan is triggered by a recursion step.
-     */
-    RECURSION: 2,
-    /**
-     * The scan is triggered by a min activations depth skew.
-     */
-    MIN_ACTIVATIONS: 3,
-};
+export const scan_state = SCAN_STATE;
 
 const WI_ENTRY_HEADER_TEMPLATE = $('#entry_edit_template .world_entry');
 const WI_ENTRY_EDIT_TEMPLATE = $('#entry_edit_template .world_entry_edit');
@@ -99,10 +90,20 @@ export const SORT_ORDER_KEY = 'world_info_sort_order';
 export const METADATA_KEY = 'world_info';
 
 export const DEFAULT_DEPTH = 4;
-export const DEFAULT_WEIGHT = 100;
-export const MAX_SCAN_DEPTH = 1000;
+export { DEFAULT_WEIGHT, MAX_SCAN_DEPTH };
 const MAX_COMMENT_LENGTH = 100;
-const KNOWN_DECORATORS = ['@@activate', '@@dont_activate'];
+
+function createWorldInfoBuffer(messages: string[], globalScanData = defaultGlobalScanData): WorldInfoBuffer {
+    return new WorldInfoBuffer(messages, globalScanData, {
+        getBaseDepth: () => world_info_depth,
+        getCaseSensitive: () => world_info_case_sensitive,
+        getMatchWholeWords: () => world_info_match_whole_words,
+    });
+}
+
+function createWorldInfoTimedEffects(chat: string[], entries: any[], isDryRun = false): WorldInfoTimedEffects {
+    return new WorldInfoTimedEffects(chat, entries, chat_metadata as TimedWorldInfoMetadataHost, isDryRun);
+}
 
 // Typedef area
 /**
@@ -186,676 +187,6 @@ const KNOWN_DECORATORS = ['@@activate', '@@dont_activate'];
  * @property {(value: any) => boolean} [arrayFilter] - Optional filter function for array fields to filter out unwanted values
  */
 // End typedef area
-
-/** @type {Readonly<WIGlobalScanData>} */
-const defaultGlobalScanData = Object.freeze({
-    trigger: 'normal',
-    personaDescription: '',
-    characterDescription: '',
-    characterPersonality: '',
-    characterDepthPrompt: '',
-    scenario: '',
-    creatorNotes: '',
-});
-
-/**
- * Represents a scanning buffer for one evaluation of World Info.
- */
-class WorldInfoBuffer {
-    /**
-     * @type {Map<string, object>} Map of entries that need to be activated no matter what
-     */
-    static externalActivations = new Map();
-
-    /**
-     * @type {WIGlobalScanData} Chat independent data to be scanned, such as persona and character descriptions
-     */
-    #globalScanData = null;
-
-    /**
-     * @type {string[]} Array of messages sorted by ascending depth
-     */
-    #depthBuffer = [];
-
-    /**
-     * @type {string[]} Array of strings added by recursive scanning
-     */
-    #recurseBuffer = [];
-
-    /**
-     * @type {string[]} Array of strings added by prompt injections that are valid for the current scan
-     */
-    #injectBuffer = [];
-
-    /**
-     * @type {number} The skew of the global scan depth. Used in "min activations"
-     */
-    #skew = 0;
-
-    /**
-     * @type {number} The starting depth of the global scan depth.
-     */
-    #startDepth = 0;
-
-    /**
-     * Cached depth slice strings keyed by effective depth.
-     */
-    #depthSliceCache = new Map<number, string>();
-
-    /**
-     * Cached haystacks (raw + lazily computed lowercase) keyed by depth, global scan mask, and recurse inclusion.
-     */
-    #haystackCache = new Map<string, { raw: string; lower: string | null }>();
-
-    /**
-     * Most recently retrieved haystack entry for O(1) reference-identity lookup in `matchKeys`.
-     */
-    #lastHaystack: { raw: string; lower: string | null } | null = null;
-
-    /**
-     * Fallback lowercase cache if `matchKeys` is called with a string not coming from the last `get()` call.
-     */
-    #fallbackLowerCache = new Map<string, string>();
-
-    /**
-     * Cached joined inject buffer suffix (invalidated on `addInject`).
-     */
-    #joinedInject: string | null = null;
-
-    /**
-     * Cached joined recurse buffer suffix (invalidated on `addRecurse`).
-     */
-    #joinedRecurse: string | null = null;
-
-    /**
-     * Initialize the buffer with the given messages.
-     * @param {string[]} messages Array of messages to add to the buffer
-     * @param {WIGlobalScanData} globalScanData Chat independent context to be scanned
-     */
-    constructor(messages, globalScanData) {
-        this.#initDepthBuffer(messages);
-        this.#globalScanData = globalScanData;
-    }
-
-    /**
-     * Populates the buffer with the given messages.
-     * @param {string[]} messages Array of messages to add to the buffer
-     * @returns {void} Hardly seen nothing down here
-     */
-    #initDepthBuffer(messages) {
-        for (let depth = 0; depth < MAX_SCAN_DEPTH; depth++) {
-            if (messages[depth]) {
-                this.#depthBuffer[depth] = messages[depth].trim();
-            }
-            // break if last message is reached
-            if (depth === messages.length - 1) {
-                break;
-            }
-        }
-    }
-
-    /**
-     * Returns the cached lowercased version of a haystack string.
-     * @param {string} haystack The raw haystack string
-     * @returns {string} The lowercased haystack
-     */
-    #getLowerHaystack(haystack: string): string {
-        if (!haystack) {
-            return '';
-        }
-
-        if (this.#lastHaystack && haystack === this.#lastHaystack.raw) {
-            if (this.#lastHaystack.lower === null) {
-                this.#lastHaystack.lower = haystack.toLowerCase();
-            }
-            return this.#lastHaystack.lower;
-        }
-
-        let lower = this.#fallbackLowerCache.get(haystack);
-        if (lower === undefined) {
-            lower = haystack.toLowerCase();
-            this.#fallbackLowerCache.set(haystack, lower);
-        }
-        return lower;
-    }
-
-    /**
-     * Gets all messages up to the given depth + recursion buffer.
-     * @param {WIScanEntry} entry The entry that triggered the scan
-     * @param {number} scanState The state of the scan
-     * @returns {string} A slice of buffer until the given depth (inclusive)
-     */
-    get(entry, scanState) {
-        let depth = entry.scanDepth ?? this.getDepth();
-        if (depth <= this.#startDepth) {
-            return '';
-        }
-
-        if (depth < 0) {
-            console.error(`[WI] Invalid WI scan depth ${depth}. Must be >= 0`);
-            return '';
-        }
-
-        if (depth > MAX_SCAN_DEPTH) {
-            console.warn(`[WI] Invalid WI scan depth ${depth}. Truncating to ${MAX_SCAN_DEPTH}`);
-            depth = MAX_SCAN_DEPTH;
-        }
-
-        const effectiveDepth = Math.min(depth, this.#depthBuffer.length);
-        const globalScan = this.#globalScanData;
-        const globalMask =
-            (entry.matchPersonaDescription && globalScan?.personaDescription ? 1 : 0) |
-            (entry.matchCharacterDescription && globalScan?.characterDescription ? 2 : 0) |
-            (entry.matchCharacterPersonality && globalScan?.characterPersonality ? 4 : 0) |
-            (entry.matchCharacterDepthPrompt && globalScan?.characterDepthPrompt ? 8 : 0) |
-            (entry.matchScenario && globalScan?.scenario ? 16 : 0) |
-            (entry.matchCreatorNotes && globalScan?.creatorNotes ? 32 : 0);
-        const includeRecurse = this.#recurseBuffer.length > 0 && scanState !== scan_state.MIN_ACTIVATIONS;
-        const cacheKey = `${effectiveDepth}:${globalMask}:${includeRecurse ? 1 : 0}`;
-
-        let cached = this.#haystackCache.get(cacheKey);
-        if (!cached) {
-            const MATCHER = '\x01';
-            const JOINER = '\n' + MATCHER;
-
-            let result = this.#depthSliceCache.get(effectiveDepth);
-            if (result === undefined) {
-                result = MATCHER + this.#depthBuffer.slice(this.#startDepth, effectiveDepth).join(JOINER);
-                this.#depthSliceCache.set(effectiveDepth, result);
-            }
-
-            if (globalMask & 1) {
-                result += JOINER + globalScan.personaDescription;
-            }
-            if (globalMask & 2) {
-                result += JOINER + globalScan.characterDescription;
-            }
-            if (globalMask & 4) {
-                result += JOINER + globalScan.characterPersonality;
-            }
-            if (globalMask & 8) {
-                result += JOINER + globalScan.characterDepthPrompt;
-            }
-            if (globalMask & 16) {
-                result += JOINER + globalScan.scenario;
-            }
-            if (globalMask & 32) {
-                result += JOINER + globalScan.creatorNotes;
-            }
-
-            if (this.#injectBuffer.length > 0) {
-                if (this.#joinedInject === null) {
-                    this.#joinedInject = JOINER + this.#injectBuffer.join(JOINER);
-                }
-                result += this.#joinedInject;
-            }
-
-            // Min activations should not include the recursion buffer
-            if (includeRecurse) {
-                if (this.#joinedRecurse === null) {
-                    this.#joinedRecurse = JOINER + this.#recurseBuffer.join(JOINER);
-                }
-                result += this.#joinedRecurse;
-            }
-
-            cached = { raw: result, lower: null };
-            this.#haystackCache.set(cacheKey, cached);
-        }
-
-        this.#lastHaystack = cached;
-        return cached.raw;
-    }
-
-    /**
-     * Matches the given string against the buffer.
-     * @param {string} haystack The string to search in
-     * @param {string} needle The string to search for
-     * @param {WIScanEntry} entry The entry that triggered the scan
-     * @returns {boolean} True if the string was found in the buffer
-     */
-    matchKeys(haystack, needle, entry) {
-        return matchWorldInfoKey(
-            haystack,
-            needle,
-            {
-                caseSensitive: Boolean(entry.caseSensitive ?? world_info_case_sensitive),
-                matchWholeWords: Boolean(entry.matchWholeWords ?? world_info_match_whole_words),
-            },
-            (text) => this.#getLowerHaystack(text),
-        );
-    }
-
-    /**
-     * Adds a message to the recursion buffer.
-     * @param {string} message The message to add
-     */
-    addRecurse(message) {
-        this.#recurseBuffer.push(message);
-        this.#joinedRecurse = null;
-        this.#haystackCache.clear();
-        this.#lastHaystack = null;
-    }
-
-    /**
-     * Adds an injection to the buffer.
-     * @param {string} message The injection to add
-     */
-    addInject(message) {
-        this.#injectBuffer.push(message);
-        this.#joinedInject = null;
-        this.#haystackCache.clear();
-        this.#lastHaystack = null;
-    }
-
-    /**
-     * Checks if the recursion buffer is not empty.
-     * @returns {boolean} Returns true if the recursion buffer is not empty, otherwise false
-     */
-    hasRecurse() {
-        return this.#recurseBuffer.length > 0;
-    }
-
-    /**
-     * Increments skew to advance the scan range.
-     */
-    advanceScan() {
-        this.#skew++;
-    }
-
-    /**
-     * @returns {number} Settings' depth + current skew.
-     */
-    getDepth() {
-        return world_info_depth + this.#skew;
-    }
-
-    /**
-     * Get the externally activated version of the entry, if there is one.
-     * @param {object} entry WI entry to check
-     * @returns {object|undefined} the external version if the entry is forcefully activated, undefined otherwise
-     */
-    getExternallyActivated(entry) {
-        return WorldInfoBuffer.externalActivations.get(`${entry.world}.${entry.uid}`);
-    }
-
-    /**
-     * Clean-up the external effects for entries.
-     */
-    resetExternalEffects() {
-        WorldInfoBuffer.externalActivations = new Map();
-    }
-
-    /**
-     * Gets the match score for the given entry.
-     * @param {WIScanEntry} entry Entry to check
-     * @param {number} scanState The state of the scan
-     * @returns {number} The number of key activations for the given entry
-     */
-    getScore(entry, scanState) {
-        const bufferState = this.get(entry, scanState);
-        let numberOfPrimaryKeys = 0;
-        let numberOfSecondaryKeys = 0;
-        let primaryScore = 0;
-        let secondaryScore = 0;
-
-        // Increment score for every key found in the buffer
-        if (Array.isArray(entry.key)) {
-            numberOfPrimaryKeys = entry.key.length;
-            for (const key of entry.key) {
-                if (this.matchKeys(bufferState, key, entry)) {
-                    primaryScore++;
-                }
-            }
-        }
-
-        // Increment score for every secondary key found in the buffer
-        if (Array.isArray(entry.keysecondary)) {
-            numberOfSecondaryKeys = entry.keysecondary.length;
-            for (const key of entry.keysecondary) {
-                if (this.matchKeys(bufferState, key, entry)) {
-                    secondaryScore++;
-                }
-            }
-        }
-
-        // No keys == no score
-        if (!numberOfPrimaryKeys) {
-            return 0;
-        }
-
-        // Only positive logic influences the score
-        if (numberOfSecondaryKeys > 0) {
-            switch (entry.selectiveLogic) {
-                // AND_ANY: Add both scores
-                case world_info_logic.AND_ANY:
-                    return primaryScore + secondaryScore;
-                // AND_ALL: Add both scores if all secondary keys are found, otherwise only primary score
-                case world_info_logic.AND_ALL:
-                    return secondaryScore === numberOfSecondaryKeys ? primaryScore + secondaryScore : primaryScore;
-            }
-        }
-
-        return primaryScore;
-    }
-}
-
-/**
- * Represents a timed effects manager for World Info.
- */
-class WorldInfoTimedEffects {
-    /**
-     * Array of chat messages.
-     * @type {string[]}
-     */
-    #chat = [];
-
-    /**
-     * Array of entries.
-     * @type {WIScanEntry[]}
-     */
-    #entries = [];
-
-    /**
-     * Is this a dry run?
-     * @type {boolean}
-     */
-    #isDryRun = false;
-
-    /**
-     * Buffer for active timed effects.
-     * @type {Record<TimedEffectType, WIScanEntry[]>}
-     */
-    #buffer = {
-        'sticky': [],
-        'cooldown': [],
-        'delay': [],
-    };
-
-    /**
-     * Callbacks for effect types ending.
-     * @type {Record<TimedEffectType, (entry: WIScanEntry) => void>}
-     */
-    #onEnded = {
-        /**
-         * Callback for when a sticky entry ends.
-         * Sets an entry on cooldown immediately if it has a cooldown.
-         * @param {WIScanEntry} entry Entry that ended sticky
-         */
-        'sticky': (entry) => {
-            if (!entry.cooldown) {
-                return;
-            }
-
-            const key = this.#getEntryKey(entry);
-            const effect = this.#getEntryTimedEffect('cooldown', entry, true);
-            chat_metadata.timedWorldInfo.cooldown[key] = effect;
-            console.log(`[WI] Adding cooldown entry ${key} on ended sticky: start=${effect.start}, end=${effect.end}, protected=${effect.protected}`);
-            // Set the cooldown immediately for this evaluation
-            this.#buffer.cooldown.push(entry);
-        },
-
-        /**
-         * Callback for when a cooldown entry ends.
-         * No-op, essentially.
-         * @param {WIScanEntry} entry Entry that ended cooldown
-         */
-        'cooldown': (entry) => {
-            console.debug('[WI] Cooldown ended for entry', entry.uid);
-        },
-
-        'delay': () => { },
-    };
-
-    /**
-     * Initialize the timed effects with the given messages.
-     * @param {string[]} chat Array of chat messages
-     * @param {WIScanEntry[]} entries Array of entries
-     * @param {boolean} isDryRun Whether the operation is a dry run
-     */
-    constructor(chat, entries, isDryRun = false) {
-        this.#chat = chat;
-        this.#entries = entries;
-        this.#isDryRun = isDryRun;
-        this.#ensureChatMetadata();
-    }
-
-    /**
-     * Verify correct structure of chat metadata.
-     */
-    #ensureChatMetadata() {
-        if (!chat_metadata.timedWorldInfo) {
-            chat_metadata.timedWorldInfo = {};
-        }
-
-        ['sticky', 'cooldown'].forEach(type => {
-            // Ensure the property exists and is an object
-            if (!chat_metadata.timedWorldInfo[type] || typeof chat_metadata.timedWorldInfo[type] !== 'object') {
-                chat_metadata.timedWorldInfo[type] = {};
-            }
-
-            // Clean up invalid entries
-            Object.entries(chat_metadata.timedWorldInfo[type]).forEach(([key, value]) => {
-                if (!value || typeof value !== 'object') {
-                    delete chat_metadata.timedWorldInfo[type][key];
-                }
-            });
-        });
-    }
-
-    /**
-    * Gets a hash for a WI entry.
-    * @param {WIScanEntry} entry WI entry
-    * @returns {number} String hash
-    */
-    #getEntryHash(entry) {
-        return entry.hash;
-    }
-
-    /**
-     * Gets a unique-ish key for a WI entry.
-     * @param {WIScanEntry} entry WI entry
-     * @returns {string} String key for the entry
-     */
-    #getEntryKey(entry) {
-        return `${entry.world}.${entry.uid}`;
-    }
-
-    /**
-     * Gets a timed effect for a WI entry.
-     * @param {TimedEffectType} type Type of timed effect
-     * @param {WIScanEntry} entry WI entry
-     * @param {boolean} isProtected If the effect should be protected
-     * @returns {WITimedEffect} Timed effect for the entry
-     */
-    #getEntryTimedEffect(type, entry, isProtected) {
-        return {
-            hash: this.#getEntryHash(entry),
-            start: this.#chat.length,
-            end: this.#chat.length + Number(entry[type]),
-            protected: !!isProtected,
-        };
-    }
-
-    /**
-     * Processes entries for a given type of timed effect.
-     * @param {TimedEffectType} type Identifier for the type of timed effect
-     * @param {WIScanEntry[]} buffer Buffer to store the entries
-     * @param {(entry: WIScanEntry) => void} onEnded Callback for when a timed effect ends
-     */
-    #checkTimedEffectOfType(type, buffer, onEnded) {
-        const effects = Object.entries(chat_metadata.timedWorldInfo[type]) as [string, any][];
-        for (const [key, value] of effects) {
-            console.log(`[WI] Processing ${type} entry ${key}`, value);
-            const entry = this.#entries.find(x => String(this.#getEntryHash(x)) === String(value.hash));
-
-            if (this.#chat.length <= Number(value.start) && !value.protected) {
-                console.log(`[WI] Removing ${type} entry ${key} from timedWorldInfo: chat not advanced`, value);
-                delete chat_metadata.timedWorldInfo[type][key];
-                continue;
-            }
-
-            // Missing entries (they could be from another character's lorebook)
-            if (!entry) {
-                if (this.#chat.length >= Number(value.end)) {
-                    console.log(`[WI] Removing ${type} entry from timedWorldInfo: entry not found and interval passed`, entry);
-                    delete chat_metadata.timedWorldInfo[type][key];
-                }
-                continue;
-            }
-
-            // Ignore invalid entries (not configured for timed effects)
-            if (!entry[type]) {
-                console.log(`[WI] Removing ${type} entry from timedWorldInfo: entry not ${type}`, entry);
-                delete chat_metadata.timedWorldInfo[type][key];
-                continue;
-            }
-
-            if (this.#chat.length >= Number(value.end)) {
-                console.log(`[WI] Removing ${type} entry from timedWorldInfo: ${type} interval passed`, entry);
-                delete chat_metadata.timedWorldInfo[type][key];
-                if (typeof onEnded === 'function') {
-                    onEnded(entry);
-                }
-                continue;
-            }
-
-            buffer.push(entry);
-            console.log(`[WI] Timed effect "${type}" applied to entry`, entry);
-        }
-    }
-
-    /**
-     * Processes entries for the "delay" timed effect.
-     * @param {WIScanEntry[]} buffer Buffer to store the entries
-     */
-    #checkDelayEffect(buffer) {
-        for (const entry of this.#entries) {
-            if (!entry.delay) {
-                continue;
-            }
-
-            if (this.#chat.length < entry.delay) {
-                buffer.push(entry);
-                console.log('[WI] Timed effect "delay" applied to entry', entry);
-            }
-        }
-    }
-
-    /**
-     * Checks for timed effects on chat messages.
-     */
-    checkTimedEffects() {
-        if (!this.#isDryRun) {
-            this.#checkTimedEffectOfType('sticky', this.#buffer.sticky, this.#onEnded.sticky.bind(this));
-            this.#checkTimedEffectOfType('cooldown', this.#buffer.cooldown, this.#onEnded.cooldown.bind(this));
-        }
-        this.#checkDelayEffect(this.#buffer.delay);
-    }
-
-    /**
-     * Gets raw timed effect metadatum for a WI entry.
-     * @param {TimedEffectType} type Type of timed effect
-     * @param {WIScanEntry} entry WI entry
-     * @returns {WITimedEffect} Timed effect for the entry
-     */
-    getEffectMetadata(type, entry) {
-        if (!this.isValidEffectType(type)) {
-            return null;
-        }
-
-        const key = this.#getEntryKey(entry);
-        return chat_metadata.timedWorldInfo[type][key];
-    }
-
-    /**
-     * Sets a timed effect for a WI entry.
-     * @param {TimedEffectType} type Type of timed effect
-     * @param {WIScanEntry} entry WI entry to check
-     */
-    #setTimedEffectOfType(type, entry) {
-        // Skip if entry does not have the type (sticky or cooldown)
-        if (!entry[type]) {
-            return;
-        }
-
-        const key = this.#getEntryKey(entry);
-
-        if (!chat_metadata.timedWorldInfo[type][key]) {
-            const effect = this.#getEntryTimedEffect(type, entry, false);
-            chat_metadata.timedWorldInfo[type][key] = effect;
-
-            console.log(`[WI] Adding ${type} entry ${key}: start=${effect.start}, end=${effect.end}, protected=${effect.protected}`);
-        }
-    }
-
-    /**
-     * Sets timed effects on chat messages.
-     * @param {WIScanEntry[]} activatedEntries Entries that were activated
-     */
-    setTimedEffects(activatedEntries) {
-        if (this.#isDryRun) return;
-        for (const entry of activatedEntries) {
-            this.#setTimedEffectOfType('sticky', entry);
-            this.#setTimedEffectOfType('cooldown', entry);
-        }
-    }
-
-    /**
-     * Force set a timed effect for a WI entry.
-     * @param {TimedEffectType} type Type of timed effect
-     * @param {WIScanEntry} entry WI entry
-     * @param {boolean} newState The state of the effect
-     */
-    setTimedEffect(type, entry, newState) {
-        if (!this.isValidEffectType(type)) {
-            return;
-        }
-        if (this.#isDryRun && type !== 'delay') {
-            return;
-        }
-
-        const key = this.#getEntryKey(entry);
-        delete chat_metadata.timedWorldInfo[type][key];
-
-        if (newState) {
-            const effect = this.#getEntryTimedEffect(type, entry, false);
-            chat_metadata.timedWorldInfo[type][key] = effect;
-            console.log(`[WI] Adding ${type} entry ${key}: start=${effect.start}, end=${effect.end}, protected=${effect.protected}`);
-        }
-    }
-
-    /**
-     * Check if the string is a valid timed effect type.
-     * @param {string} type Name of the timed effect
-     * @returns {boolean} Is recognized type
-     */
-    isValidEffectType(type) {
-        return typeof type === 'string' && ['sticky', 'cooldown', 'delay'].includes(type.trim().toLowerCase());
-    }
-
-    /**
-     * Check if the current entry is sticky activated.
-     * @param {TimedEffectType} type Type of timed effect
-     * @param {WIScanEntry} entry WI entry to check
-     * @returns {boolean} True if the entry is active
-     */
-    isEffectActive(type, entry) {
-        if (!this.isValidEffectType(type)) {
-            return false;
-        }
-
-        return this.#buffer[type]?.some(x => this.#getEntryHash(x) === this.#getEntryHash(entry)) ?? false;
-    }
-
-    /**
-     * Clean-up previously set timed effects.
-     */
-    cleanUp() {
-        for (const buffer of Object.values(this.#buffer)) {
-            buffer.splice(0, buffer.length);
-        }
-    }
-}
 
 export function getWorldInfoSettings() {
     return {
@@ -1612,7 +943,7 @@ function registerWorldInfoSlashCommands() {
 
         entry.world = file; // Required by the timed effects manager
         const chat = getScanningChat();
-        const timedEffects = new WorldInfoTimedEffects(chat, [entry]);
+        const timedEffects = createWorldInfoTimedEffects(chat, [entry]);
 
         if (!timedEffects.isValidEffectType(effect)) {
             toastr.warning('Valid effect type is required');
@@ -1661,7 +992,7 @@ function registerWorldInfoSlashCommands() {
 
         entry.world = file; // Required by the timed effects manager
         const chat = getScanningChat();
-        const timedEffects = new WorldInfoTimedEffects(chat, [entry]);
+        const timedEffects = createWorldInfoTimedEffects(chat, [entry]);
 
         if (!timedEffects.isValidEffectType(effect)) {
             toastr.warning('Valid effect type is required');
@@ -4805,59 +4136,6 @@ export async function getSortedEntries() {
 
 
 /**
- * Parse decorators from worldinfo content
- * @param {string} content The content to parse
- * @returns {[string[],string]} The decorators found in the content and the content without decorators
-*/
-function parseDecorators(content) {
-    /**
-     * Check if the decorator is known
-     * @param {string} data string to check
-     * @returns {boolean} true if the decorator is known
-    */
-    const isKnownDecorator = (data) => {
-        if (data.startsWith('@@@')) {
-            data = data.substring(1);
-        }
-
-        for (let i = 0; i < KNOWN_DECORATORS.length; i++) {
-            if (data.startsWith(KNOWN_DECORATORS[i])) {
-                return true;
-            }
-        }
-        return false;
-    };
-
-    if (content.startsWith('@@')) {
-        let newContent = content;
-        const splited = content.split('\n');
-        let decorators = [];
-        let fallbacked = false;
-
-        for (let i = 0; i < splited.length; i++) {
-            if (splited[i].startsWith('@@')) {
-                if (splited[i].startsWith('@@@') && !fallbacked) {
-                    continue;
-                }
-
-                if (isKnownDecorator(splited[i])) {
-                    decorators.push(splited[i].startsWith('@@@') ? splited[i].substring(1) : splited[i]);
-                    fallbacked = false;
-                } else {
-                    fallbacked = true;
-                }
-            } else {
-                newContent = splited.slice(i).join('\n');
-                break;
-            }
-        }
-        return [decorators, newContent];
-    }
-
-    return [[], content];
-}
-
-/**
  * Performs a scan on the chat and returns the world info activated.
  * @param {string[]} chat The chat messages to scan, in reverse order.
  * @param {number} maxContext The maximum context size of the generation.
@@ -4868,7 +4146,7 @@ function parseDecorators(content) {
 //MARK: checkWorldInfo
 export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData = defaultGlobalScanData) {
     const context = getContext();
-    const buffer = new WorldInfoBuffer(chat, globalScanData);
+    const buffer = createWorldInfoBuffer(chat, globalScanData);
 
     console.debug(`[WI] --- START WI SCAN (on ${chat.length} messages, trigger = ${globalScanData.trigger})${isDryRun ? ' (DRY RUN)' : ''} ---`);
 
@@ -4885,8 +4163,7 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
         }
     }
 
-    /** @type {scan_state} */
-    let scanState = scan_state.INITIAL;
+    let scanState: ScanState = scan_state.INITIAL;
     let token_budget_overflowed = false;
     let count = 0;
     let allActivatedEntries = new Map<string, any>();
@@ -4937,7 +4214,7 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
 
     console.debug(`[WI] Context size: ${maxContext}; WI budget: ${budget} (max% = ${world_info_budget}%, cap = ${world_info_budget_cap})`);
     const sortedEntries = await getSortedEntries();
-    const timedEffects = new WorldInfoTimedEffects(chat, sortedEntries, isDryRun);
+    const timedEffects = createWorldInfoTimedEffects(chat, sortedEntries, isDryRun);
 
     timedEffects.checkTimedEffects();
 
@@ -4971,10 +4248,10 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
         console.debug('[WI] Scan state', Object.entries(scan_state).find(x => x[1] === scanState));
 
         // Until decided otherwise, we set the loop to stop scanning after this
-        let nextScanState = scan_state.NONE;
+        let nextScanState: ScanState = scan_state.NONE;
 
         // Loop and find all entries that can activate here
-        let activatedNow = new Set();
+        let activatedNow = new Set<any>();
 
         for (const entry of sortedEntries) {
             // Logging preparation
@@ -5541,189 +4818,11 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
  * @param {number} scanState The current scan state
  * @param {Map<string, boolean>} hasStickyMap The sticky entries map
  */
-function filterGroupsByScoring(groups: Record<string, any[]>, buffer, removeEntry, scanState, hasStickyMap) {
-    for (const [key, group] of Object.entries(groups)) {
-        // Group scoring is disabled both globally and for the group entries
-        if (!world_info_use_group_scoring && !group.some(x => x.useGroupScoring)) {
-            console.debug(`[WI] Skipping group scoring for group '${key}'`);
-            continue;
-        }
-
-        // If the group has any sticky entries, the rest are already removed by the timed effects filter
-        const hasAnySticky = hasStickyMap.get(key);
-        if (hasAnySticky) {
-            console.debug(`[WI] Skipping group scoring check, group '${key}' has sticky entries`);
-            continue;
-        }
-
-        const scores = group.map(entry => buffer.getScore(entry, scanState));
-        const maxScore = Math.max(...scores);
-        console.debug(`[WI] Group '${key}' max score:`, maxScore);
-        //console.table(group.map((entry, i) => ({ uid: entry.uid, key: JSON.stringify(entry.key), score: scores[i] })));
-
-        for (let i = 0; i < group.length; i++) {
-            const isScored = group[i].useGroupScoring ?? world_info_use_group_scoring;
-
-            if (!isScored) {
-                continue;
-            }
-
-            if (scores[i] < maxScore) {
-                console.debug(`[WI] Entry ${group[i].uid}`, `removed as score loser from inclusion group '${key}'`, group[i]);
-                removeEntry(group[i]);
-                group.splice(i, 1);
-                scores.splice(i, 1);
-                i--;
-            }
-        }
-    }
-}
-
-/**
- * Removes entries on cooldown and forces sticky entries as winners.
- * @param {Record<string, WIScanEntry[]>} groups The groups to filter
- * @param {WorldInfoTimedEffects} timedEffects The timed effects to use
- * @param {(entry: WIScanEntry) => void} removeEntry The function to remove an entry
- * @returns {Map<string, boolean>} If any sticky entries were found
- */
-function filterGroupsByTimedEffects(groups: Record<string, any[]>, timedEffects, removeEntry) {
-    /** @type {Map<string, boolean>} */
-    const hasStickyMap = new Map();
-
-    for (const [key, group] of Object.entries(groups)) {
-        hasStickyMap.set(key, false);
-
-        // If the group has any sticky entries, leave only the sticky entries
-        const stickyEntries = group.filter(x => timedEffects.isEffectActive('sticky', x));
-        if (stickyEntries.length) {
-            for (const entry of group) {
-                if (stickyEntries.includes(entry)) {
-                    continue;
-                }
-
-                console.debug(`[WI] Entry ${entry.uid}`, `removed as a non-sticky loser from inclusion group '${key}'`, entry);
-                removeEntry(entry);
-            }
-
-            hasStickyMap.set(key, true);
-        }
-
-        // It should not be possible for an entry on cooldown/delay to event get into the grouping phase but @Wolfsblvt told me to leave it here.
-        const cooldownEntries = group.filter(x => timedEffects.isEffectActive('cooldown', x));
-        if (cooldownEntries.length) {
-            console.debug(`[WI] Inclusion group '${key}' has entries on cooldown. They will be removed.`, cooldownEntries);
-            for (const entry of cooldownEntries) {
-                removeEntry(entry);
-            }
-        }
-
-        const delayEntries = group.filter(x => timedEffects.isEffectActive('delay', x));
-        if (delayEntries.length) {
-            console.debug(`[WI] Inclusion group '${key}' has entries with delay. They will be removed.`, delayEntries);
-            for (const entry of delayEntries) {
-                removeEntry(entry);
-            }
-        }
-    }
-
-    return hasStickyMap;
-}
-
-/**
- * Filters entries by inclusion groups.
- * @param {object[]} newEntries Entries activated on current recursion level
- * @param {Map<string, object>} allActivatedEntries Map of all activated entries
- * @param {WorldInfoBuffer} buffer The buffer to use for scanning
- * @param {number} scanState The current scan state
- * @param {WorldInfoTimedEffects} timedEffects The timed effects currently active
- */
 function filterByInclusionGroups(newEntries: any[], allActivatedEntries: Map<string, any>, buffer, scanState, timedEffects) {
-    console.debug('[WI] --- INCLUSION GROUP CHECKS ---');
-
-    const grouped: Record<string, any[]> = newEntries.filter(x => x.group).reduce((acc: Record<string, any[]>, item) => {
-        item.group.split(/,\s*/).filter(x => x).forEach(group => {
-            if (!acc[group]) {
-                acc[group] = [];
-            }
-            acc[group].push(item);
-        });
-        return acc;
-    }, {});
-
-    if (Object.keys(grouped).length === 0) {
-        console.debug('[WI] No inclusion groups found');
-        return;
-    }
-
-    const removeEntry = (entry) => newEntries.splice(newEntries.indexOf(entry), 1);
-    function removeAllBut(group, chosen, logging = true) {
-        for (const entry of group) {
-            if (entry === chosen) {
-                continue;
-            }
-
-            if (logging) console.debug(`[WI] Entry ${entry.uid}`, `removed as loser from inclusion group '${entry.group}'`, entry);
-            removeEntry(entry);
-        }
-    }
-
-    const hasStickyMap = filterGroupsByTimedEffects(grouped, timedEffects, removeEntry);
-    filterGroupsByScoring(grouped, buffer, removeEntry, scanState, hasStickyMap);
-
-    for (const [key, group] of Object.entries(grouped)) {
-        console.debug(`[WI] Checking inclusion group '${key}' with ${group.length} entries`, group);
-
-        // If the group has any sticky entries, the rest are already removed by the timed effects filter
-        const hasAnySticky = hasStickyMap.get(key);
-        if (hasAnySticky) {
-            console.debug(`[WI] Skipping inclusion group check, group '${key}' has sticky entries`);
-            continue;
-        }
-
-        if (Array.from(allActivatedEntries.values()).some(x => x.group === key)) {
-            console.debug(`[WI] Skipping inclusion group check, group '${key}' was already activated`);
-            // We need to forcefully deactivate all other entries in the group
-            removeAllBut(group, null, false);
-            continue;
-        }
-
-        if (!Array.isArray(group) || group.length <= 1) {
-            console.debug('[WI] Skipping inclusion group check, only one entry');
-            continue;
-        }
-
-        // Check for group prio
-        const prios = group.filter(x => x.groupOverride).sort(sortFn);
-        if (prios.length) {
-            console.debug(`[WI] Entry ${prios[0].uid}`, `activated as prio winner from inclusion group '${key}'`, prios[0]);
-            removeAllBut(group, prios[0]);
-            continue;
-        }
-
-        // Do weighted random using entry's weight
-        const totalWeight = group.reduce((acc, item) => acc + (item.groupWeight ?? DEFAULT_WEIGHT), 0);
-        const rollValue = Math.random() * totalWeight;
-        let currentWeight = 0;
-        let winner = null;
-
-        for (const entry of group) {
-            currentWeight += (entry.groupWeight ?? DEFAULT_WEIGHT);
-
-            if (rollValue <= currentWeight) {
-                console.debug(`[WI] Entry ${entry.uid}`, `activated as roll winner from inclusion group '${key}'`, entry);
-                winner = entry;
-                break;
-            }
-        }
-
-        if (!winner) {
-            console.debug(`[WI] Failed to activate inclusion group '${key}', no winner found`);
-            continue;
-        }
-
-        // Remove every group item from newEntries but the winner
-        removeAllBut(group, winner);
-    }
+    filterWorldInfoInclusionGroups(newEntries, allActivatedEntries, buffer, scanState, timedEffects, {
+        useGroupScoring: world_info_use_group_scoring,
+        comparePriority: sortFn,
+    });
 }
 
 function convertAgnaiMemoryBook(inputObj) {
