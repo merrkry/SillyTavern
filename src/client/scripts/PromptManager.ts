@@ -1,6 +1,14 @@
 'use strict';
 
 import { DOMPurify } from '../lib.js';
+import {
+    DEFAULT_PROMPT_DEPTH as DEFAULT_DEPTH,
+    DEFAULT_PROMPT_ORDER as DEFAULT_ORDER,
+    INJECTION_POSITION,
+    migrateLegacyPromptSettings,
+    Prompt,
+    PromptCollection,
+} from '../core/prompt-collection.js';
 
 import { event_types, eventSource, is_send_press, main_api, substituteParams } from '../script.js';
 import { is_group_generating } from './group-chats.js';
@@ -28,242 +36,26 @@ function debouncePromise(func, delay) {
     };
 }
 
-const DEFAULT_DEPTH = 4;
-const DEFAULT_ORDER = 100;
 const DRY_RUN_DEBOUNCE_MS = 150;
 
-/**
- * @enum {number}
- */
-export const INJECTION_POSITION = {
-    RELATIVE: 0,
-    ABSOLUTE: 1,
-};
+export { INJECTION_POSITION, PromptCollection };
 
 /**
  * Register migrations for the prompt manager when settings are loaded or an Open AI preset is loaded.
  */
 const registerPromptManagerMigration = () => {
     const migrate = (settings, savePreset = null, presetName = null) => {
-        if ('Default' === presetName) return;
-
-        if (settings.main_prompt || settings.nsfw_prompt || settings.jailbreak_prompt) {
+        if (migrateLegacyPromptSettings(settings, chatCompletionDefaultPrompts.prompts, presetName)) {
             console.log('Running prompt manager configuration migration');
-            if (settings.prompts === undefined || settings.prompts.length === 0) settings.prompts = structuredClone(chatCompletionDefaultPrompts.prompts);
-
-            const findPrompt = (identifier) => settings.prompts.find(prompt => identifier === prompt.identifier);
-            if (settings.main_prompt) {
-                findPrompt('main').content = settings.main_prompt;
-                delete settings.main_prompt;
+            if (savePreset && presetName) {
+                savePreset(presetName, settings, false);
             }
-
-            if (settings.nsfw_prompt) {
-                findPrompt('nsfw').content = settings.nsfw_prompt;
-                delete settings.nsfw_prompt;
-            }
-
-            if (settings.jailbreak_prompt) {
-                findPrompt('jailbreak').content = settings.jailbreak_prompt;
-                delete settings.jailbreak_prompt;
-            }
-
-            if (savePreset && presetName) savePreset(presetName, settings, false);
         }
     };
 
     eventSource.on(event_types.SETTINGS_LOADED_BEFORE, settings => migrate(settings));
     eventSource.on(event_types.OAI_PRESET_CHANGED_BEFORE, event => migrate(event.preset, event.savePreset, event.presetName));
 };
-
-/**
- * Represents a prompt.
- */
-class Prompt {
-    /**
-     * Indicates if the prompt is enabled.
-     */
-    enabled: boolean;
-
-    /**
-     * Unique identifier for the prompt.
-     */
-    identifier: string;
-
-    /**
-     * Role of the prompt, e.g., 'system', 'user', etc.
-     */
-    role: string;
-
-    /**
-     * Content of the prompt.
-     */
-    content: string;
-
-    /**
-     * Display name of the prompt.
-     */
-    name: string;
-
-    /**
-     * Indicates if the prompt is a system prompt.
-     */
-    system_prompt: boolean;
-
-    /**
-     * Position of the prompt in the prompt list.
-     */
-    position: string | number | boolean;
-
-    /**
-     * Inject position of the prompt (relative = 0 or in-chat = 1)
-     */
-    injection_position: number;
-
-    /**
-     * Depth of the prompt in the chat.
-     */
-    injection_depth: number;
-
-    /**
-     * Order of the prompt in the chat.
-     */
-    injection_order: number;
-
-    /**
-     * Indicates if the prompt should not be overridden.
-     */
-    forbid_overrides: boolean;
-
-    /**
-     * Prompt is added by an extension.
-     */
-    extension: boolean;
-
-    /**
-     * A list of generation type triggers for the prompt injection.
-     */
-    injection_trigger: string[];
-
-    /**
-     * Indicates if the prompt is a marker prompt.
-     */
-    marker: boolean;
-
-    constructor({ identifier, role, content, name, system_prompt, position, injection_depth, injection_position, forbid_overrides, extension, injection_order, injection_trigger }: Partial<Prompt> = {}) {
-        this.identifier = identifier;
-        this.role = role;
-        this.content = content;
-        this.name = name;
-        this.system_prompt = system_prompt;
-        this.position = position;
-        this.injection_depth = injection_depth;
-        this.injection_position = injection_position;
-        this.forbid_overrides = forbid_overrides;
-        this.extension = extension ?? false;
-        this.injection_order = injection_order ?? DEFAULT_ORDER;
-        this.injection_trigger = injection_trigger ?? [];
-    }
-}
-
-/**
- * Representing a collection of prompts.
- */
-export class PromptCollection {
-    /**
-     * List of Prompts in the collection.
-     */
-    collection: Prompt[] = [];
-
-    /**
-     * List of identifiers of prompts that have been overridden.
-     */
-    overriddenPrompts: string[] = [];
-
-    /**
-     * Create a new PromptCollection instance.
-     *
-     * @param {...Prompt} prompts - An array of Prompt instances.
-     */
-    constructor(...prompts: Prompt[]) {
-        this.add(...prompts);
-    }
-
-    /**
-     * Checks if the provided instances are of the Prompt class.
-     *
-     * @param {...Prompt} prompts - Instances to check.
-     * @throws Will throw an error if one or more instances are not of the Prompt class.
-     */
-    checkPromptInstance(...prompts) {
-        for (let prompt of prompts) {
-            if (!(prompt instanceof Prompt)) {
-                throw new Error('Only Prompt instances can be added to PromptCollection');
-            }
-        }
-    }
-
-    /**
-     * Adds new Prompt instances to the collection.
-     *
-     * @param {...Prompt} prompts - An array of Prompt instances.
-     */
-    add(...prompts) {
-        this.checkPromptInstance(...prompts);
-        this.collection.push(...prompts);
-    }
-
-    /**
-     * Sets a Prompt instance at a specific position in the collection.
-     *
-     * @param {Prompt} prompt - The Prompt instance to set.
-     * @param {number} position - The position in the collection to set the Prompt instance.
-     */
-    set(prompt, position) {
-        this.checkPromptInstance(prompt);
-        this.collection[position] = prompt;
-    }
-
-    /**
-     * Retrieves a Prompt instance from the collection by its identifier.
-     *
-     * @param {string} identifier - The identifier of the Prompt instance to retrieve.
-     * @returns {Prompt} The Prompt instance with the provided identifier, or undefined if not found.
-     */
-    get(identifier) {
-        return this.collection.find(prompt => prompt.identifier === identifier);
-    }
-
-    /**
-     * Retrieves the index of a Prompt instance in the collection by its identifier.
-     *
-     * @param {string} identifier - The identifier of the Prompt instance to find.
-     * @returns {number} The index of the Prompt instance in the collection, or -1 if not found.
-     */
-    index(identifier) {
-        return this.collection.findIndex(prompt => prompt.identifier === identifier);
-    }
-
-    /**
-     * Checks if a Prompt instance exists in the collection by its identifier.
-     *
-     * @param {string} identifier - The identifier of the Prompt instance to check.
-     * @returns {boolean} true if the Prompt instance exists in the collection, false otherwise.
-     */
-    has(identifier) {
-        return this.index(identifier) !== -1;
-    }
-
-    /**
-     * Overrides a prompt at a specific position in the collection.
-     *
-     * @param {Prompt} prompt - The Prompt instance to override.
-     * @param {number} position - The position in the collection to override the Prompt instance.
-     */
-    override(prompt, position) {
-        this.set(prompt, position);
-        this.overriddenPrompts.push(prompt.identifier);
-    }
-}
 
 class PromptManager {
     systemPrompts: string[];
