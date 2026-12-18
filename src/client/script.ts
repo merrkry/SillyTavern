@@ -13,6 +13,17 @@ import {
 } from './lib.js';
 
 import { humanizedDateTime, favsToHotswap, getMessageTimeStamp, dragElement, isMobile, initRossMods } from './scripts/RossAscends-mods.js';
+import {
+    encodeAngleBrackets,
+    ensureMessageMediaArray,
+    escapeReasoningDelimiters,
+    formatGenerationTimerDisplay,
+    resolveMediaDisplay,
+    resolveMediaIndex,
+    stripCharacterNamePrefix,
+    unescapeCodeBlockEntities,
+    wrapQuotedText,
+} from './core/message-pipeline.js';
 import { collectActiveExtensionPromptDepths, getMaxExtensionPromptDepth } from './core/prompt-injections.js';
 import { userStatsHandler, statMesProcess, initStats } from './scripts/stats.js';
 
@@ -1957,77 +1968,20 @@ export function messageFormatting(mes, ch_name, isSystem, isUser, messageId, san
     }
 
     if (!isSystem && power_user.encode_tags) {
-        mes = canUseNegativeLookbehind()
-            ? mes.replaceAll('<', '&lt;').replace(new RegExp('(?<!^|\\n\\s*)>', 'g'), '&gt;')
-            : mes.replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+        mes = encodeAngleBrackets(mes, canUseNegativeLookbehind());
     }
 
     // Make sure reasoning strings are always shown, even if they include "<" or ">"
-    [power_user.reasoning.prefix, power_user.reasoning.suffix].forEach((reasoningString) => {
-        if (!reasoningString || !reasoningString.trim().length) {
-            return;
-        }
-        // Only replace the first occurrence of the reasoning string
-        if (mes.includes(reasoningString)) {
-            mes = mes.replace(reasoningString, escapeHtml(reasoningString));
-        }
-    });
+    mes = escapeReasoningDelimiters(mes, power_user.reasoning.prefix, power_user.reasoning.suffix);
 
     if (!isSystem) {
-        // Save double quotes in tags as a special character to prevent them from being encoded
-        if (!power_user.encode_tags) {
-            mes = mes.replace(/<([^>]+)>/g, function (_, contents) {
-                return '<' + contents.replace(/"/g, '\ufffe') + '>';
-            });
-        }
-
-        mes = mes.replace(
-            /<style>[\s\S]*?<\/style>|```[\s\S]*?```|~~~[\s\S]*?~~~|``[\s\S]*?``|`[\s\S]*?`|(".*?")|(\u201C.*?\u201D)|(\u00AB.*?\u00BB)|(\u300C.*?\u300D)|(\u300E.*?\u300F)|(\uFF02.*?\uFF02)/gim,
-            function (match, p1, p2, p3, p4, p5, p6) {
-                if (p1) {
-                    // English double quotes
-                    return `<q>"${p1.slice(1, -1)}"</q>`;
-                } else if (p2) {
-                    // Curly double quotes “ ”
-                    return `<q>“${p2.slice(1, -1)}”</q>`;
-                } else if (p3) {
-                    // Guillemets « »
-                    return `<q>«${p3.slice(1, -1)}»</q>`;
-                } else if (p4) {
-                    // Corner brackets 「 」
-                    return `<q>「${p4.slice(1, -1)}」</q>`;
-                } else if (p5) {
-                    // White corner brackets 『 』
-                    return `<q>『${p5.slice(1, -1)}』</q>`;
-                } else if (p6) {
-                    // Fullwidth quotes ＂ ＂
-                    return `<q>＂${p6.slice(1, -1)}＂</q>`;
-                } else {
-                    // Return the original match if no quotes are found
-                    return match;
-                }
-            },
-        );
-
-        // Restore double quotes in tags
-        if (!power_user.encode_tags) {
-            mes = mes.replace(/\ufffe/g, '"');
-        }
+        mes = wrapQuotedText(mes, Boolean(power_user.encode_tags));
 
         mes = mes.replaceAll('\\begin{align*}', '$$');
         mes = mes.replaceAll('\\end{align*}', '$$');
         mes = converter.makeHtml(mes);
 
-        mes = mes.replace(/<code(.*)>[\s\S]*?<\/code>/g, function (match) {
-            // Firefox creates extra newlines from <br>s in code blocks, so we replace them before converting newlines to <br>s.
-            return match.replace(/\n/gm, '\u0000');
-        });
-        mes = mes.replace(/\u0000/g, '\n'); // Restore converted newlines
-        mes = mes.trim();
-
-        mes = mes.replace(/<code(.*)>[\s\S]*?<\/code>/g, function (match) {
-            return match.replace(/&amp;/g, '&');
-        });
+        mes = unescapeCodeBlockEntities(mes.trim());
 
         mes = MessageFormatter.runStage(MessageFormatter.stage.AFTER_MARKDOWN, mes,
             { ch_name, isSystem, isUser, messageId, isReasoning },
@@ -2035,7 +1989,7 @@ export function messageFormatting(mes, ch_name, isSystem, isUser, messageId, san
     }
 
     if (!power_user.allow_name2_display && ch_name && !isUser && !isSystem) {
-        mes = mes.replace(new RegExp(`(^|\n)${escapeRegex(ch_name)}:`, 'g'), '$1');
+        mes = stripCharacterNamePrefix(mes, ch_name);
     }
 
     /** @type {DOMPurify.Config} */
@@ -2136,137 +2090,7 @@ export function updateMessageBlock(messageId, message, { rerenderMessage = true 
  * @param {ChatMessage} mes Message object
  */
 export function ensureMessageMediaIsArray(mes) {
-    /**
-     * Determines if a property of an object is a plain property (not a getter/setter or non-enumerable).
-     * @param {object} obj Object to check
-     * @param {string} name Property name
-     * @returns {boolean} True if the property is a plain property, false otherwise
-     */
-    function isPlainObjectProperty(obj, name) {
-        const hasProperty = Object.hasOwn(obj, name);
-        if (hasProperty) {
-            const descriptor = Object.getOwnPropertyDescriptor(obj, name);
-            return descriptor && descriptor.enumerable && descriptor.configurable && descriptor.writable;
-        }
-        return false;
-    }
-
-    /**
-     * Determines if a property of an object is a getter (not a plain property).
-     * @param {object} obj Object to check
-     * @param {string} name Property name
-     * @returns {boolean} True if the property is a getter, false otherwise
-     */
-    function isGetterObjectProperty(obj, name) {
-        const hasProperty = Object.hasOwn(obj, name);
-        if (hasProperty) {
-            const descriptor = Object.getOwnPropertyDescriptor(obj, name);
-            return descriptor && typeof descriptor.get === 'function';
-        }
-        return false;
-    }
-
-    /**
-     * Adds a plain property to an object that wraps around an array property.
-     * @param {object} obj Object to add property to
-     * @param {string} plainProperty Plain property name
-     * @param {string} arrayProperty Array property to back the plain property
-     * @param {(value: any) => boolean} [filterFn] Optional filter function to apply when getting/setting the plain property
-     * @param {(value: any) => any} [mapFn] Optional map function to apply when getting/setting the plain property
-     */
-    function addArrayAutoWrapper(obj, plainProperty, arrayProperty, filterFn: (value: any) => boolean = () => true, mapFn: (value: any) => any = (t) => t) {
-        // If the plain property is already a getter, do nothing.
-        const hasGetterProperty = isGetterObjectProperty(obj, plainProperty);
-        if (hasGetterProperty) {
-            return;
-        }
-
-        // Define the plain property as a getter/setter that wraps around the array property.
-        Object.defineProperty(obj, plainProperty, {
-            // Getting the plain property returns the first item in the array property, or undefined if the array is empty.
-            get: function () {
-                console.trace(`Attempting to GET an array-wrapped property '${plainProperty}'. Use the array property '${arrayProperty}' instead.`);
-                const array = Array.isArray(this[arrayProperty]) ? this[arrayProperty].filter(filterFn).map(mapFn) : [];
-                return array.length > 0 ? array[0] : void 0;
-            },
-            // Setting the plain property is not supported, as it would be ambiguous.
-            set: function () {
-                console.trace(`Attempting to SET an array-wrapped property '${plainProperty}'. Use the array property '${arrayProperty}' instead.`);
-            },
-            // Exclude the property from JSON serialization and from being listed in for...in loops.
-            enumerable: false,
-            // Make the property non-configurable to prevent deletion or redefinition.
-            configurable: false,
-        });
-    }
-
-    /**
-     * Migrates image swipes from a single image property to an array.
-     * @param {ChatMessageExtra} obj
-     */
-    function migrateMediaToArray(obj) {
-        if (isPlainObjectProperty(obj, 'file')) {
-            if (!Array.isArray(obj.files)) {
-                obj.files = [];
-            }
-            const fileValue = obj.file;
-            delete obj.file;
-            if (fileValue) {
-                obj.files.push(fileValue);
-            }
-        }
-
-        if (Array.isArray(obj.image_swipes)) {
-            if (!Array.isArray(obj.media)) {
-                obj.media = [];
-            }
-            for (const swipe of obj.image_swipes) {
-                if (swipe && typeof swipe === 'string') {
-                    obj.media_display = MEDIA_DISPLAY.GALLERY;
-                    obj.media.push({ type: MEDIA_TYPE.IMAGE, url: swipe });
-                }
-            }
-            delete obj.image_swipes;
-        }
-
-        if (isPlainObjectProperty(obj, 'image')) {
-            if (!Array.isArray(obj.media)) {
-                obj.media = [];
-            }
-            const imageValue = obj.image;
-            delete obj.image;
-            if (imageValue && typeof imageValue === 'string') {
-                obj.media.push({ type: MEDIA_TYPE.IMAGE, url: imageValue });
-            }
-            if (obj.media_display === MEDIA_DISPLAY.GALLERY) {
-                const selectedIndex = obj.media.findIndex(t => t.url === imageValue);
-                if (selectedIndex > -1) {
-                    obj.media_index = selectedIndex;
-                }
-            }
-            obj.media = obj.media.filter((v, i, a) => i === a.findIndex(t => t.url === v.url));
-        }
-
-        if (isPlainObjectProperty(obj, 'video')) {
-            if (!Array.isArray(obj.media)) {
-                obj.media = [];
-            }
-            const videoValue = obj.video;
-            delete obj.video;
-            if (videoValue && typeof videoValue === 'string') {
-                obj.media.push({ type: MEDIA_TYPE.VIDEO, url: videoValue });
-            }
-        }
-    }
-
-    if (!mes || !mes.extra || typeof mes.extra !== 'object') {
-        return;
-    }
-
-    migrateMediaToArray(mes.extra);
-    addArrayAutoWrapper(mes.extra, 'file', 'files');
-    addArrayAutoWrapper(mes.extra, 'image', 'media', (t) => t.type === MEDIA_TYPE.IMAGE, (t) => t.url);
-    addArrayAutoWrapper(mes.extra, 'video', 'media', (t) => t.type === MEDIA_TYPE.VIDEO, (t) => t.url);
+    ensureMessageMediaArray(mes);
 }
 
 /**
@@ -2275,8 +2099,7 @@ export function ensureMessageMediaIsArray(mes) {
  * @returns {MEDIA_DISPLAY} Media display setting
  */
 export function getMediaDisplay(mes) {
-    const value = mes?.extra?.media_display || power_user.media_display || MEDIA_DISPLAY.LIST;
-    return Object.values(MEDIA_DISPLAY).includes(value) ? value : MEDIA_DISPLAY.LIST;
+    return resolveMediaDisplay(mes, power_user.media_display);
 }
 
 /**
@@ -2285,14 +2108,7 @@ export function getMediaDisplay(mes) {
  * @returns {number} Media index
  */
 export function getMediaIndex(mes) {
-    if (!Array.isArray(mes?.extra?.media)) {
-        return 0;
-    }
-    const value = mes.extra?.media_index;
-    if (isNaN(value) || value < 0 || value >= mes.extra.media.length) {
-        return 0;
-    }
-    return value;
+    return resolveMediaIndex(mes);
 }
 
 /**
@@ -2763,8 +2579,8 @@ export function updateMessageElement(mes, { messageId = chat.length - 1, message
     timerValue && messageElement.find('.mes_timer').attr('title', timerTitle).text(timerValue);
     bookmarkLink && updateBookmarkDisplay(messageElement);
 
-    if (mes.extra?.bias !== '') {
-        const bias = messageFormatting(mes.extra?.bias, '', false, false, -1, {}, false);
+    if (mes.extra?.bias) {
+        const bias = messageFormatting(mes.extra.bias, '', false, false, -1, {}, false);
         messageElement.find('.mes_bias').html(bias);
     }
 
@@ -2784,7 +2600,7 @@ export function updateMessageElement(mes, { messageId = chat.length - 1, message
 
     updateMessageItemizedPromptButton(mes, { messageId, messageElement });
 
-    messageElement.find('.avatar img').on('error', function () {
+    messageElement.find('.avatar img').off('error.avatar').on('error.avatar', function () {
         $(this).hide();
         $(this).parent().html('<div class="missing-avatar fa-solid fa-user-slash"></div>');
     });
@@ -2843,21 +2659,14 @@ function formatGenerationTimer(gen_started, gen_finished, tokenCount, reasoningD
     const start = moment(gen_started);
     const finish = moment(gen_finished);
     const seconds = finish.diff(start, 'seconds', true);
-    const timerValue = `${seconds.toFixed(1)}s`;
-    const timerTitle = [
-        `Generation queued: ${start.format(dateFormat)}`,
-        `Reply received: ${finish.format(dateFormat)}`,
-        `Time to generate: ${seconds} seconds`,
-        timeToFirstToken ? `Time to first token: ${timeToFirstToken / 1000} seconds` : '',
-        reasoningDuration > 0 ? `Time to think: ${reasoningDuration / 1000} seconds` : '',
-        tokenCount > 0 ? `Token rate: ${Number(tokenCount / seconds).toFixed(3)} t/s` : '',
-    ].filter(x => x).join('\n').trim();
-
-    if (isNaN(seconds) || seconds < 0) {
-        return { timerValue: '', timerTitle };
-    }
-
-    return { timerValue, timerTitle };
+    return formatGenerationTimerDisplay(
+        seconds,
+        start.format(dateFormat),
+        finish.format(dateFormat),
+        tokenCount,
+        reasoningDuration,
+        timeToFirstToken,
+    );
 }
 
 let requestId = null;
