@@ -275,7 +275,10 @@ export function ChatComposer() {
                 )}
 
                 {/* Composer row */}
-                <div className="flex items-end gap-2 rounded-2xl border border-white/10 bg-[#12131a] p-1.5 focus-within:border-indigo-500/50 transition-colors">
+                <div
+                    id="nonQRFormItems"
+                    className="flex items-end gap-2 rounded-2xl border border-white/10 bg-[#12131a] p-1.5 focus-within:border-indigo-500/50 transition-colors"
+                >
                     {/* Quick action toolbar */}
                     <div className="flex items-center gap-0.5 pb-1 pl-0.5 shrink-0">
                         <button

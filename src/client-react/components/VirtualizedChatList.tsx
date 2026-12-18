@@ -98,7 +98,7 @@ export function VirtualizedChatList() {
     const virtualItems = virtualizer.getVirtualItems();
 
     return (
-        <div className="relative flex-1 min-h-0 flex flex-col">
+        <div id="sheld" className="relative flex-1 min-h-0 flex flex-col">
             {/*
               `#chat` is the scroll container and every `.mes` row is rendered as a direct
               child of `#chat` so third-party selectors like `$('#chat > .mes')` match directly.

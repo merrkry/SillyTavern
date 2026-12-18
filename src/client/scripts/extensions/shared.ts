@@ -568,3 +568,15 @@ export class ConnectionManagerRequestService {
         });
     }
 }
+
+/**
+ * Local WebLLM inference has been removed in this fork; these exports remain
+ * as ESM compatibility stubs for extensions that statically import them.
+ */
+export function isWebLlmSupported(): boolean {
+    return false;
+}
+
+export async function generateWebLlmChatPrompt(_messages?: unknown, _params?: unknown): Promise<string> {
+    throw new Error('Local WebLLM inference is not supported in this cloud-only fork.');
+}

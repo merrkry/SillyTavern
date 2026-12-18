@@ -198,6 +198,15 @@ router.post(
                 return response.status(404).send(`Directory does not exist at ${extensionPath}`);
             }
 
+            if (!fs.existsSync(path.join(extensionPath, '.git'))) {
+                return response.send({
+                    shortCommitHash: '',
+                    extensionPath,
+                    isUpToDate: true,
+                    remoteUrl: '',
+                });
+            }
+
             const git = simpleGit({ baseDir: extensionPath, ...OPTIONS });
             const isRepo = await git.checkIsRepo(CheckRepoActions.IS_REPO_ROOT);
             if (!isRepo) {

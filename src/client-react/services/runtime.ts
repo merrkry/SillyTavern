@@ -1166,7 +1166,11 @@ async function loadSingleExtensionModule(ext: InstalledExtensionInfo): Promise<I
         }
         if (ext.manifest.js) {
             const jsUrl = `/scripts/extensions/${ext.name}/${ext.manifest.js}`;
-            await import(/* @vite-ignore */ jsUrl);
+            const mod = await import(/* @vite-ignore */ jsUrl);
+            const activateHook = (ext.manifest as { hooks?: { activate?: string } }).hooks?.activate;
+            if (typeof activateHook === 'string' && typeof mod?.[activateHook] === 'function') {
+                await mod[activateHook]();
+            }
         }
         loadedExtensionModules.add(ext.name);
         return { ...ext, loaded: true, error: undefined };

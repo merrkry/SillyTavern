@@ -77,17 +77,23 @@ export function CompatDomBridge() {
                 checked={Boolean(oai?.max_context_unlocked)}
             />
 
-            <select
-                id="chat_completion_source"
-                value={String(oai?.chat_completion_source ?? CHAT_COMPLETION_SOURCES.OPENAI)}
-                onChange={() => {}}
-            >
-                {ALL_SOURCES.map((src) => (
-                    <option key={src} value={src}>
-                        {src}
-                    </option>
-                ))}
-            </select>
+            <div id="rm_api_block">
+                <select id="main_api" value="openai" onChange={() => {}}>
+                    <option value="openai">Chat Completion</option>
+                    <option value="novel">NovelAI</option>
+                </select>
+                <select
+                    id="chat_completion_source"
+                    value={String(oai?.chat_completion_source ?? CHAT_COMPLETION_SOURCES.OPENAI)}
+                    onChange={() => {}}
+                >
+                    {ALL_SOURCES.map((src) => (
+                        <option key={src} value={src}>
+                            {src}
+                        </option>
+                    ))}
+                </select>
+            </div>
 
             <select
                 id="settings_preset_openai"

@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import tailwindcss from '@tailwindcss/vite';
@@ -10,60 +11,33 @@ const compatDir = path.resolve(reactRoot, 'compat');
 
 /**
  * Emits the React 19 app alongside live ESM compatibility entry points at
- * `/script.js`, `/lib.js`, and all 28+ `/scripts/*.js` paths required by
- * third-party SillyTavern extensions (including JS-Slash-Runner), sharing one
- * live module graph with the React Zustand stores.
+ * `/script.js`, `/lib.js`, and every `/scripts/<path>.js` module under
+ * `src/client-react/compat/scripts/`, sharing one live module graph with the
+ * React Zustand stores.
  */
-const compatEntries: Record<string, string> = {
-    index: path.resolve(reactRoot, 'index.html'),
-    script: path.resolve(compatDir, 'script.ts'),
-    lib: path.resolve(compatDir, 'lib.ts'),
-    'scripts/openai': path.resolve(compatDir, 'scripts/openai.ts'),
-    'scripts/world-info': path.resolve(compatDir, 'scripts/world-info.ts'),
-    'scripts/utils': path.resolve(compatDir, 'scripts/utils.ts'),
-    'scripts/extensions': path.resolve(compatDir, 'scripts/extensions.ts'),
-    'scripts/st-context': path.resolve(compatDir, 'scripts/st-context.ts'),
-    'scripts/personas': path.resolve(compatDir, 'scripts/personas.ts'),
-    'scripts/power-user': path.resolve(compatDir, 'scripts/power-user.ts'),
-    'scripts/authors-note': path.resolve(compatDir, 'scripts/authors-note.ts'),
-    'scripts/i18n': path.resolve(compatDir, 'scripts/i18n.ts'),
-    'scripts/macros': path.resolve(compatDir, 'scripts/macros.ts'),
-    'scripts/RossAscends-mods': path.resolve(compatDir, 'scripts/RossAscends-mods.ts'),
-    'scripts/PromptManager': path.resolve(compatDir, 'scripts/PromptManager.ts'),
-    'scripts/popup': path.resolve(compatDir, 'scripts/popup.ts'),
-    'scripts/preset-manager': path.resolve(compatDir, 'scripts/preset-manager.ts'),
-    'scripts/user': path.resolve(compatDir, 'scripts/user.ts'),
-    'scripts/reasoning': path.resolve(compatDir, 'scripts/reasoning.ts'),
-    'scripts/sse-stream': path.resolve(compatDir, 'scripts/sse-stream.ts'),
-    'scripts/slash-commands': path.resolve(compatDir, 'scripts/slash-commands.ts'),
-    'scripts/slash-commands/SlashCommand': path.resolve(compatDir, 'scripts/slash-commands/SlashCommand.ts'),
-    'scripts/slash-commands/SlashCommandArgument': path.resolve(
-        compatDir,
-        'scripts/slash-commands/SlashCommandArgument.ts',
-    ),
-    'scripts/slash-commands/SlashCommandParser': path.resolve(
-        compatDir,
-        'scripts/slash-commands/SlashCommandParser.ts',
-    ),
-    'scripts/slash-commands/SlashCommandEnumValue': path.resolve(
-        compatDir,
-        'scripts/slash-commands/SlashCommandEnumValue.ts',
-    ),
-    'scripts/slash-commands/SlashCommandCommonEnumsProvider': path.resolve(
-        compatDir,
-        'scripts/slash-commands/SlashCommandCommonEnumsProvider.ts',
-    ),
-    'scripts/tokenizers': path.resolve(compatDir, 'scripts/tokenizers.ts'),
-    'scripts/macros/engine/MacroRegistry': path.resolve(compatDir, 'scripts/macros/engine/MacroRegistry.ts'),
-    'scripts/templates': path.resolve(compatDir, 'scripts/templates.ts'),
-    'scripts/group-chats': path.resolve(compatDir, 'scripts/group-chats.ts'),
-    'scripts/char-data': path.resolve(compatDir, 'scripts/char-data.ts'),
-    'scripts/extensions/regex/engine': path.resolve(compatDir, 'scripts/extensions/regex/engine.ts'),
-    'scripts/events': path.resolve(compatDir, 'scripts/events.ts'),
-    'scripts/variables': path.resolve(compatDir, 'scripts/variables.ts'),
-    'scripts/constants': path.resolve(compatDir, 'scripts/constants.ts'),
-    'scripts/secrets': path.resolve(compatDir, 'scripts/secrets.ts'),
-};
+function collectCompatEntries(): Record<string, string> {
+    const entries: Record<string, string> = {
+        index: path.resolve(reactRoot, 'index.html'),
+        script: path.resolve(compatDir, 'script.ts'),
+        lib: path.resolve(compatDir, 'lib.ts'),
+    };
+
+    const scriptsDir = path.resolve(compatDir, 'scripts');
+    const walk = (dir: string) => {
+        if (!fs.existsSync(dir)) return;
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+            const fullPath = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+                walk(fullPath);
+            } else if (entry.isFile() && entry.name.endsWith('.ts') && !entry.name.endsWith('.d.ts')) {
+                const rel = path.relative(compatDir, fullPath).replace(/\.ts$/, '').split(path.sep).join('/');
+                entries[rel] = fullPath;
+            }
+        }
+    };
+    walk(scriptsDir);
+    return entries;
+}
 
 export default defineConfig({
     root: reactRoot,
@@ -80,7 +54,7 @@ export default defineConfig({
         sourcemap: false,
         chunkSizeWarningLimit: 2000,
         rollupOptions: {
-            input: compatEntries,
+            input: collectCompatEntries(),
             preserveEntrySignatures: 'strict',
             output: {
                 format: 'es',
