@@ -1,4 +1,9 @@
 import { Fuse } from '../lib.js';
+import {
+    isValidDelimitedRegex,
+    matchWorldInfoKey,
+    parseDelimitedRegex,
+} from '../core/world-info-matcher.js';
 
 import { saveSettings, substituteParams, getRequestHeaders, chat_metadata, this_chid, characters, saveCharacterDebounced, menu_type, eventSource, event_types, getExtensionPromptByName, saveMetadata, getCurrentChatId, extension_prompt_roles, create_save, createOrEditCharacter, name1, getOneCharacter, select_selected_character } from '../script.js';
 import { download, debounce, initScrollHeight, resetScrollHeight, parseJsonFile, extractDataFromPng, getFileBuffer, getCharaFilename, getSortableDelay, escapeRegex, PAGINATION_TEMPLATE, navigation_option, waitUntilCondition, isTrueBoolean, setValueByPath, flashHighlight, select2ModifyOptions, getSelect2OptionId, dynamicSelect2DataViaAjax, highlightRegex, select2ChoiceClickSubscribe, isFalseBoolean, getSanitizedFilename, checkOverwriteExistingData, getStringHash, parseStringArray, cancelDebounce, findChar, onlyUnique, equalsIgnoreCaseAndAccents, uuidv4, normalizeArray, getUniqueName, logSlashCommandWarn, addLongPressEvent, escapeHtml, setInfoBlock, clearInfoBlock } from './utils.js';
@@ -98,109 +103,6 @@ export const DEFAULT_WEIGHT = 100;
 export const MAX_SCAN_DEPTH = 1000;
 const MAX_COMMENT_LENGTH = 100;
 const KNOWN_DECORATORS = ['@@activate', '@@dont_activate'];
-const REGEX_CACHE_MAX_SIZE = 2000;
-
-/**
- * Bounded LRU cache backed by Map insertion order.
- * Values must not be `undefined`, since `undefined` signals a cache miss.
- */
-class BoundedLruCache<K, V> {
-    #maxSize: number;
-    #map = new Map<K, V>();
-
-    constructor(maxSize: number) {
-        this.#maxSize = maxSize;
-    }
-
-    get(key: K): V | undefined {
-        const value = this.#map.get(key);
-        if (value === undefined) {
-            return undefined;
-        }
-        // Refresh recency
-        this.#map.delete(key);
-        this.#map.set(key, value);
-        return value;
-    }
-
-    set(key: K, value: V): void {
-        if (this.#map.has(key)) {
-            this.#map.delete(key);
-        } else if (this.#map.size >= this.#maxSize) {
-            const oldest = this.#map.keys().next();
-            if (!oldest.done) {
-                this.#map.delete(oldest.value);
-            }
-        }
-        this.#map.set(key, value);
-    }
-}
-
-const parsedRegexCache = new BoundedLruCache<string, RegExp | null>(REGEX_CACHE_MAX_SIZE);
-const wholeWordRegexCache = new BoundedLruCache<string, RegExp>(REGEX_CACHE_MAX_SIZE);
-
-/**
- * Internal cached parser for slash-delimited regex strings.
- * Callers MUST reset `lastIndex = 0` before `.test()`/`.exec()` on the returned RegExp.
- * @param {string} input - A delimited regex string
- * @returns {RegExp|null} Cached RegExp instance or null if invalid
- */
-function parseRegexCached(input: string): RegExp | null {
-    // Fast-path plaintext keys that cannot match `/pattern/flags`
-    if (typeof input !== 'string' || input.length < 3 || input.charCodeAt(0) !== 47) {
-        return null;
-    }
-
-    const cached = parsedRegexCache.get(input);
-    if (cached !== undefined) {
-        return cached;
-    }
-
-    // Extracting the regex pattern and flags
-    const match = input.match(/^\/([\w\W]+?)\/([gimsuy]*)$/);
-    if (!match) {
-        parsedRegexCache.set(input, null);
-        return null; // Not a valid regex format
-    }
-
-    let [, pattern, flags] = match;
-
-    // If we find any unescaped slash delimiter, we also exit out.
-    // JS doesn't care about delimiters inside regex patterns, but for this to be a valid regex outside of our implementation,
-    // we have to make sure that our delimiter is correctly escaped. Or every other engine would fail.
-    if (pattern.match(/(^|[^\\])\//)) {
-        parsedRegexCache.set(input, null);
-        return null;
-    }
-
-    // Now we need to actually unescape the slash delimiters, because JS doesn't care about delimiters
-    pattern = pattern.replace('\\/', '/');
-
-    // Then we return the regex. If it fails, it was invalid syntax.
-    try {
-        const regex = new RegExp(pattern, flags);
-        parsedRegexCache.set(input, regex);
-        return regex;
-    } catch {
-        parsedRegexCache.set(input, null);
-        return null;
-    }
-}
-
-/**
- * Gets a cached whole-word boundary RegExp for a transformed single-word key.
- * @param {string} transformedKey - Plaintext key already transformed for case sensitivity
- * @returns {RegExp} Cached boundary RegExp
- */
-function getWholeWordRegexCached(transformedKey: string): RegExp {
-    let regex = wholeWordRegexCache.get(transformedKey);
-    if (!regex) {
-        // Use custom boundaries to include punctuation and other non-alphanumeric characters
-        regex = new RegExp(`(?:^|\\W)(${escapeRegex(transformedKey)})(?:$|\\W)`);
-        wholeWordRegexCache.set(transformedKey, regex);
-    }
-    return regex;
-}
 
 // Typedef area
 /**
@@ -512,34 +414,15 @@ class WorldInfoBuffer {
      * @returns {boolean} True if the string was found in the buffer
      */
     matchKeys(haystack, needle, entry) {
-        // If the needle is a regex, we do regex pattern matching and override all the other options
-        const keyRegex = parseRegexCached(needle);
-        if (keyRegex) {
-            keyRegex.lastIndex = 0;
-            return keyRegex.test(haystack);
-        }
-
-        // Otherwise we do normal matching of plaintext with the chosen entry settings
-        const caseSensitive = entry.caseSensitive ?? world_info_case_sensitive;
-        const searchHaystack = caseSensitive ? haystack : this.#getLowerHaystack(haystack);
-        const transformedString = caseSensitive ? needle : needle.toLowerCase();
-        const matchWholeWords = entry.matchWholeWords ?? world_info_match_whole_words;
-
-        if (matchWholeWords) {
-            if (/\s/.test(transformedString)) {
-                return searchHaystack.includes(transformedString);
-            } else {
-                const regex = getWholeWordRegexCached(transformedString);
-                regex.lastIndex = 0;
-                if (regex.test(searchHaystack)) {
-                    return true;
-                }
-            }
-        } else {
-            return searchHaystack.includes(transformedString);
-        }
-
-        return false;
+        return matchWorldInfoKey(
+            haystack,
+            needle,
+            {
+                caseSensitive: Boolean(entry.caseSensitive ?? world_info_case_sensitive),
+                matchWholeWords: Boolean(entry.matchWholeWords ?? world_info_match_whole_words),
+            },
+            (text) => this.#getLowerHaystack(text),
+        );
     }
 
     /**
@@ -3157,7 +3040,7 @@ function customTokenizer(input, _selection, callback) {
  * @returns {boolean} Whether this would be a valid regex that can be parsed and executed
  */
 function isValidRegex(input) {
-    return parseRegexCached(input) !== null;
+    return isValidDelimitedRegex(input);
 }
 
 /**
@@ -3170,8 +3053,7 @@ function isValidRegex(input) {
  * @returns {RegExp|null} The regex object, or null if not a valid regex
  */
 export function parseRegexFromString(input) {
-    const cached = parseRegexCached(input);
-    return cached ? new RegExp(cached) : null;
+    return parseDelimitedRegex(input);
 }
 
 /**
@@ -6304,13 +6186,20 @@ export async function importWorldInfo(file) {
  * Forces the world info editor to open on a specific world.
  * @param {string} worldName The name of the world to open
  */
-export function openWorldInfoEditor(worldName) {
+export async function openWorldInfoEditor(worldName) {
     console.log(`Opening lorebook for ${worldName}`);
     if (!$('#WorldInfo').is(':visible')) {
         $('#WIDrawerIcon').trigger('click');
     }
     const index = world_names.indexOf(worldName);
-    $('#world_editor_select').val(index).trigger('change');
+    $('#world_info_search').val('');
+    worldInfoFilter.setFilterData(FILTER_TYPES.WORLD_INFO_SEARCH, '', true);
+    $('#world_editor_select').val(index);
+    if (index === -1) {
+        await hideWorldEditor();
+    } else {
+        await showWorldEditor(worldName);
+    }
 }
 
 /**

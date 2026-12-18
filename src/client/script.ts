@@ -13,6 +13,7 @@ import {
 } from './lib.js';
 
 import { humanizedDateTime, favsToHotswap, getMessageTimeStamp, dragElement, isMobile, initRossMods } from './scripts/RossAscends-mods.js';
+import { collectActiveExtensionPromptDepths, getMaxExtensionPromptDepth } from './core/prompt-injections.js';
 import { userStatsHandler, statMesProcess, initStats } from './scripts/stats.js';
 
 import {
@@ -3381,18 +3382,7 @@ export async function getExtensionPromptByName(moduleName) {
  * @returns {number[]} Sorted unique depths (0 <= depth <= MAX_INJECTION_DEPTH)
  */
 export function getActiveExtensionPromptDepths(): number[] {
-    const depths = new Set<number>();
-    for (const prompt of Object.values(extension_prompts)) {
-        if (!prompt || prompt.position != extension_prompt_types.IN_CHAT || !prompt.value) {
-            continue;
-        }
-        const depth = Number(prompt.depth ?? 0);
-        if (!Number.isFinite(depth) || depth < 0) {
-            continue;
-        }
-        depths.add(Math.min(Math.floor(depth), MAX_INJECTION_DEPTH));
-    }
-    return Array.from(depths).sort((a, b) => a - b);
+    return collectActiveExtensionPromptDepths(extension_prompts, extension_prompt_types.IN_CHAT, MAX_INJECTION_DEPTH);
 }
 
 /**
@@ -3401,8 +3391,7 @@ export function getActiveExtensionPromptDepths(): number[] {
  * @returns {number} Maximum depth of extension prompts (capped at MAX_INJECTION_DEPTH), or -1 if none
  */
 export function getExtensionPromptMaxDepth(): number {
-    const depths = getActiveExtensionPromptDepths();
-    return depths.length > 0 ? depths[depths.length - 1] : -1;
+    return getMaxExtensionPromptDepth(extension_prompts, extension_prompt_types.IN_CHAT, MAX_INJECTION_DEPTH);
 }
 
 /**

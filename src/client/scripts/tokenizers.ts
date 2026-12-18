@@ -1,4 +1,9 @@
 import { localforage } from '../lib.js';
+import {
+    DEFAULT_MAX_TOKEN_CACHE_ENTRIES,
+    guesstimateTokenCount,
+    TokenCountCache,
+} from '../core/token-cache.js';
 import { getRequestHeaders, main_api, nai_settings } from '../script.js';
 import { power_user, registerDebugFunction } from './power-user.js';
 import { chat_completion_sources, getModelById, oai_settings } from './openai.js';
@@ -157,51 +162,23 @@ const TOKENIZER_URLS: Record<number, { encode?: string; decode?: string; count?:
     },
 };
 
-const MAX_TOKEN_CACHE_ENTRIES = 5000;
+const MAX_TOKEN_CACHE_ENTRIES = DEFAULT_MAX_TOKEN_CACHE_ENTRIES;
 const TOKEN_CACHE_SAVE_INTERVAL_MS = 30_000;
 
-const textEncoder = new TextEncoder();
 const objectStore = localforage.createInstance({ name: 'SillyTavern_ChatCompletions' });
 
-// Bounded LRU cache (Map iteration order is insertion order: oldest first, newest last)
-const tokenCache = new Map<string, number>();
-let tokenCacheDirty = false;
+const tokenCache = new TokenCountCache(MAX_TOKEN_CACHE_ENTRIES);
 let lastTokenCacheSaveTime = Date.now();
 let tokenCacheSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let tokenCacheSavePromise: Promise<void> | null = null;
 const inFlightWarmKeys = new Set<string>();
 
 function tokenCacheGet(key: string): number | undefined {
-    const value = tokenCache.get(key);
-    if (value !== undefined) {
-        tokenCache.delete(key);
-        tokenCache.set(key, value);
-    }
-    return value;
+    return tokenCache.get(key);
 }
 
 function tokenCacheSet(key: string, value: number, markDirty = true): void {
-    if (typeof value !== 'number' || Number.isNaN(value)) {
-        return;
-    }
-    const existing = tokenCache.get(key);
-    if (existing === value) {
-        tokenCache.delete(key);
-        tokenCache.set(key, value);
-        return;
-    }
-    if (tokenCache.has(key)) {
-        tokenCache.delete(key);
-    } else if (tokenCache.size >= MAX_TOKEN_CACHE_ENTRIES) {
-        const oldestKey = tokenCache.keys().next().value;
-        if (oldestKey !== undefined) {
-            tokenCache.delete(oldestKey);
-        }
-    }
-    tokenCache.set(key, value);
-    if (markDirty) {
-        tokenCacheDirty = true;
-    }
+    tokenCache.set(key, value, markDirty);
 }
 
 /**
@@ -210,57 +187,32 @@ function tokenCacheSet(key: string, value: number, markDirty = true): void {
  * @returns {number} Token count.
  */
 export function guesstimate(str) {
-    const byteLength = textEncoder.encode(str).length;
-    return Math.ceil(byteLength / BYTES_PER_TOKEN);
+    return guesstimateTokenCount(str, BYTES_PER_TOKEN);
 }
 
 async function loadTokenCache() {
     try {
         console.debug('Chat Completions: loading token cache');
         const stored = await objectStore.getItem('tokenCache');
-        tokenCache.clear();
-        if (Array.isArray(stored)) {
-            const start = Math.max(0, stored.length - MAX_TOKEN_CACHE_ENTRIES);
-            for (let i = start; i < stored.length; i++) {
-                const entry = stored[i];
-                if (Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[1] === 'number' && !Number.isNaN(entry[1])) {
-                    tokenCacheSet(entry[0], entry[1], false);
-                }
-            }
-        } else if (stored && typeof stored === 'object') {
-            // Migrate legacy flat or nested { [chatId]: { [cacheKey]: count } } cache formats
-            for (const [key, value] of Object.entries(stored as Record<string, unknown>)) {
-                if (typeof value === 'number' && !Number.isNaN(value)) {
-                    tokenCacheSet(key, value, false);
-                } else if (value && typeof value === 'object') {
-                    for (const [innerKey, innerValue] of Object.entries(value as Record<string, unknown>)) {
-                        if (typeof innerValue === 'number' && !Number.isNaN(innerValue)) {
-                            tokenCacheSet(innerKey, innerValue, false);
-                        }
-                    }
-                }
-            }
-        }
-        tokenCacheDirty = false;
+        tokenCache.hydrate(stored);
         lastTokenCacheSaveTime = Date.now();
     } catch (e) {
         console.log('Chat Completions: unable to load token cache, using default value', e);
         tokenCache.clear();
-        tokenCacheDirty = false;
         lastTokenCacheSaveTime = Date.now();
     }
 }
 
 async function flushTokenCache(): Promise<void> {
-    if (!tokenCacheDirty) {
+    if (!tokenCache.dirty) {
         return;
     }
     if (tokenCacheSavePromise) {
         return tokenCacheSavePromise;
     }
 
-    const entries = Array.from(tokenCache.entries());
-    tokenCacheDirty = false;
+    const entries = tokenCache.serialize();
+    tokenCache.markClean();
     lastTokenCacheSaveTime = Date.now();
 
     tokenCacheSavePromise = (async () => {
@@ -268,7 +220,7 @@ async function flushTokenCache(): Promise<void> {
             console.debug('Chat Completions: saving token cache');
             await objectStore.setItem('tokenCache', entries);
         } catch (e) {
-            tokenCacheDirty = true;
+            tokenCache.markDirty();
             console.log('Chat Completions: unable to save token cache', e);
         } finally {
             tokenCacheSavePromise = null;
@@ -279,7 +231,7 @@ async function flushTokenCache(): Promise<void> {
 }
 
 export async function saveTokenCache() {
-    if (!tokenCacheDirty) {
+    if (!tokenCache.dirty) {
         return;
     }
 
@@ -308,7 +260,6 @@ async function resetTokenCache() {
             tokenCacheSaveTimer = null;
         }
         tokenCache.clear();
-        tokenCacheDirty = false;
         await objectStore.removeItem('tokenCache');
         toastr.success('Token cache cleared. Please reload the chat to re-tokenize it.');
     } catch (e) {
@@ -1313,7 +1264,7 @@ export async function initTokenizers() {
     await loadTokenCache();
     if (typeof document !== 'undefined') {
         document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'hidden' && tokenCacheDirty) {
+            if (document.visibilityState === 'hidden' && tokenCache.dirty) {
                 void flushTokenCache();
             }
         });

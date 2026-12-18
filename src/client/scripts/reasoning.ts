@@ -1,6 +1,7 @@
 import {
     moment,
 } from '../lib.js';
+import { formatReasoningBlock, parseReasoningBlock } from '../core/reasoning-parser.js';
 import { chat, closeMessageEditor, event_types, eventSource, main_api, messageFormatting, saveChatConditional, saveChatDebounced, saveSettingsDebounced, substituteParams, syncMesToSwipe, updateMessageBlock } from '../script.js';
 import { getRegexedString, regex_placement } from './extensions/regex/engine.js';
 import { getCurrentLocale, t, translate } from './i18n.js';
@@ -1488,34 +1489,10 @@ export function getReasoningTemplateByName(name) {
  * @returns {ParsedReasoning|null} Parsed reasoning block and message content
  */
 export function parseReasoningFromString(str, { strict = true } = {}, template = null) {
-    template = template ?? power_user.reasoning;  // if no template given, use the currently selected template
-
-    // Both prefix and suffix must be defined
-    if (!template.prefix || !template.suffix) {
-        return null;
-    }
-
-    try {
-        const regex = new RegExp(`${(strict ? '^\\s*?' : '')}${escapeRegex(template.prefix)}(.*?)${escapeRegex(template.suffix)}`, 's');
-
-        let didReplace = false;
-        let reasoning = '';
-        let content = String(str).replace(regex, (_match, captureGroup) => {
-            didReplace = true;
-            reasoning = captureGroup;
-            return '';
-        });
-
-        if (didReplace) {
-            reasoning = trimSpaces(reasoning);
-            content = trimSpaces(content);
-        }
-
-        return { reasoning, content };
-    } catch (error) {
-        console.error('[Reasoning] Error parsing reasoning block', error);
-        return null;
-    }
+    return parseReasoningBlock(str, template ?? power_user.reasoning, {
+        strict,
+        trimSpaces: Boolean(power_user.trim_spaces),
+    });
 }
 
 /**
@@ -1537,15 +1514,11 @@ export function formatReasoning(reasoning, content, template = null) {
         return { formatted: content, contentOnly: content };
     }
 
-    // Substitute macros in template parts
-    const prefix = substituteParams(template.prefix || '');
-    const suffix = substituteParams(template.suffix || '');
-    const separator = substituteParams(template.separator || '');
-
-    // Build the formatted string: prefix + reasoning + suffix + separator + content
-    const formatted = `${prefix}${reasoning}${suffix}${separator}${content}`;
-
-    return { formatted, contentOnly: content };
+    return formatReasoningBlock(reasoning, content, {
+        prefix: substituteParams(template.prefix || ''),
+        suffix: substituteParams(template.suffix || ''),
+        separator: substituteParams(template.separator || ''),
+    });
 }
 
 /**

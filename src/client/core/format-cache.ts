@@ -1,3 +1,5 @@
+import { LruCache } from './lru-cache.js';
+
 export const DEFAULT_FORMAT_CACHE_LIMIT = 500;
 export const MAX_CACHEABLE_MESSAGE_LENGTH = 131_072;
 
@@ -232,46 +234,30 @@ export function buildFormatCacheKey(params: FormatCacheKeyParams): string {
  * Bounded LRU cache backed by Map insertion order (O(1) get/set/eviction).
  */
 export class FormatCache {
-    readonly #maxEntries: number;
-    readonly #entries = new Map<string, string>();
+    readonly #cache: LruCache<string, string>;
 
     constructor(maxEntries = DEFAULT_FORMAT_CACHE_LIMIT) {
-        this.#maxEntries = Math.max(1, Math.floor(maxEntries));
+        this.#cache = new LruCache<string, string>(Math.max(1, Math.floor(maxEntries)));
     }
 
     get size(): number {
-        return this.#entries.size;
+        return this.#cache.size;
     }
 
     get(key: string): string | undefined {
-        const value = this.#entries.get(key);
-        if (value === undefined) {
-            return undefined;
-        }
-        // Promote entry to most-recently-used position.
-        this.#entries.delete(key);
-        this.#entries.set(key, value);
-        return value;
+        return this.#cache.get(key);
     }
 
     set(key: string, value: string): void {
-        if (this.#entries.has(key)) {
-            this.#entries.delete(key);
-        } else if (this.#entries.size >= this.#maxEntries) {
-            const oldestKey = this.#entries.keys().next().value;
-            if (oldestKey !== undefined) {
-                this.#entries.delete(oldestKey);
-            }
-        }
-        this.#entries.set(key, value);
+        this.#cache.set(key, value);
     }
 
     delete(key: string): boolean {
-        return this.#entries.delete(key);
+        return this.#cache.delete(key);
     }
 
     clear(): void {
-        this.#entries.clear();
+        this.#cache.clear();
     }
 }
 
