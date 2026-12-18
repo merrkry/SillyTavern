@@ -15,9 +15,8 @@ function parseArg(flag: string, fallback: string): string {
     return fallback;
 }
 
-const frontend = parseArg('--frontend', 'compat');
-const port = parseArg('--port', frontend === 'react' ? '18101' : '18100');
-const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), `st-e2e-${frontend}-`));
+const port = parseArg('--port', '18100');
+const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'st-e2e-'));
 const dataRoot = path.join(tempRoot, 'data');
 const configPath = path.join(tempRoot, 'config.yaml');
 
@@ -44,8 +43,6 @@ const child = spawn(
     process.execPath,
     [
         serverEntry,
-        '--frontend',
-        frontend,
         '--port',
         port,
         '--listen',

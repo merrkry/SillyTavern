@@ -11,7 +11,7 @@ export const testSetup = {
     },
 
     /**
-     * Waits for SillyTavern (either compat or react frontend) to finish loading.
+     * Waits for SillyTavern to finish loading.
      */
     awaitST: async ({ page }: { page: Page }): Promise<void> => {
         await page.goto('/');
@@ -42,8 +42,8 @@ export const testSetup = {
                 const stReady =
                     typeof (window as unknown as { SillyTavern?: { getContext?: unknown } }).SillyTavern?.getContext ===
                     'function';
-                const reactRootReady = document.querySelector('#root [data-testid="st-react-shell"], #chat') !== null;
-                return preloaderGone && stReady && reactRootReady;
+                const chatReady = document.getElementById('chat') !== null;
+                return preloaderGone && stReady && chatReady;
             },
             undefined,
             { timeout: 45_000 },

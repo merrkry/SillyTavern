@@ -1,5 +1,3 @@
-export type FrontendMode = 'compat' | 'react';
-
 export const CHAT_COMPLETION_SOURCES = {
     OPENAI: 'openai',
     CLAUDE: 'claude',

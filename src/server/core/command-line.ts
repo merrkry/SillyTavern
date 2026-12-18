@@ -4,7 +4,6 @@ import envPaths from 'env-paths';
 import ipRegex from 'ip-regex';
 import { hideBin } from 'yargs/helpers';
 import yargs from 'yargs/yargs';
-import type { FrontendMode } from '../../shared/constants.js';
 import { initConfig } from './config-init.js';
 import { color, getConfigValue, stringToBool } from './util.js';
 
@@ -21,7 +20,6 @@ export interface CommandLineArguments {
     configPath: string;
     dataRoot: string;
     port: number;
-    frontend: FrontendMode;
     listen: boolean;
     listenAddressIPv6: string;
     listenAddressIPv4: string;
@@ -51,8 +49,6 @@ export interface CommandLineArguments {
     getBrowserLaunchUrl: (hostname: string) => URL;
 }
 
-const FRONTEND_MODES: readonly FrontendMode[] = ['compat', 'react'];
-
 function parseBoolOrAuto(value: unknown): boolean | string | null {
     if (value === null || value === undefined) {
         return null;
@@ -80,7 +76,6 @@ export class CommandLineParser {
             configPath,
             dataRoot: dataPath,
             port: 8000,
-            frontend: 'compat' as FrontendMode,
             listen: false,
             listenAddressIPv6: '[::]',
             listenAddressIPv4: '0.0.0.0',
@@ -137,11 +132,6 @@ export class CommandLineParser {
                 type: 'string',
                 default: null as string | null,
                 describe: 'Path to the config file (only for standalone mode)',
-            })
-            .option('frontend', {
-                type: 'string',
-                choices: FRONTEND_MODES,
-                describe: 'Frontend implementation to serve ("compat" or "react")',
             })
             .option('enableIPv6', {
                 type: 'string',
@@ -327,25 +317,10 @@ export class CommandLineParser {
             );
         }
 
-        const rawFrontend = cliArguments.frontend ?? getConfigValue<string>('frontend', defaultConfig.frontend);
-        let frontend: FrontendMode = defaultConfig.frontend;
-        if (rawFrontend === 'compat' || rawFrontend === 'react') {
-            frontend = rawFrontend;
-        } else {
-            console.warn(
-                color.red('`frontend` option invalid'),
-                '\n use:',
-                FRONTEND_MODES,
-                '\n setting to:',
-                defaultConfig.frontend,
-            );
-        }
-
         const result: CommandLineArguments = {
             configPath,
             dataRoot,
             port: cliArguments.port ?? getConfigValue<number>('port', defaultConfig.port, 'number'),
-            frontend,
             listen: cliArguments.listen ?? getConfigValue<boolean>('listen', defaultConfig.listen, 'boolean'),
             listenAddressIPv6:
                 cliArguments.listenAddressIPv6 ??

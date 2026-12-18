@@ -186,8 +186,8 @@ if (!cliArgs.disableCsrf) {
     });
 }
 
-// Frontend serving (compat or react build) + static fallback to public/
-const frontendServe = createFrontendServeMiddleware(cliArgs.frontend);
+// Frontend serving (dist/client build) + static fallback to public/
+const frontendServe = createFrontendServeMiddleware();
 
 app.get('/', cacheBuster.middleware, (request, response) => {
     if (shouldRedirectToLogin(request)) {
@@ -252,7 +252,7 @@ async function preSetupTasks(): Promise<void> {
     const version = await getVersion();
 
     console.log();
-    console.log(`SillyTavern ${version.pkgVersion} (frontend: ${color.cyan(cliArgs.frontend)})`);
+    console.log(`SillyTavern ${version.pkgVersion}`);
     if (version.gitBranch && version.commitDate) {
         const date = new Date(version.commitDate);
         const localDate = date.toLocaleString('en-US', { timeZoneName: 'short' });

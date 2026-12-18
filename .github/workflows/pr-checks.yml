@@ -33,9 +33,7 @@ jobs:
         run: pnpm typecheck
 
       - name: Lint (Oxlint & Biome)
-        run: |
-          pnpm exec oxlint src/server src/shared src/client-react tests/unit tests/e2e/helpers tests/e2e/react tests/e2e/shared
-          pnpm exec biome check src/server src/shared src/client-react tests/unit tests/e2e/helpers tests/e2e/react tests/e2e/shared
+        run: pnpm lint
 
       - name: Build all targets
         run: pnpm build

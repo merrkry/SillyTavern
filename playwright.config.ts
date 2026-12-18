@@ -19,7 +19,10 @@ function resolveChromiumExecutable(): string | undefined {
 
     for (const candidate of ['chromium', 'chromium-browser', 'google-chrome', 'google-chrome-stable']) {
         try {
-            const resolved = execFileSync('which', [candidate], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+            const resolved = execFileSync('which', [candidate], {
+                encoding: 'utf8',
+                stdio: ['ignore', 'pipe', 'ignore'],
+            }).trim();
             if (resolved && fs.existsSync(resolved)) {
                 return resolved;
             }
@@ -33,8 +36,7 @@ function resolveChromiumExecutable(): string | undefined {
 
 const executablePath = resolveChromiumExecutable();
 const externalBaseURL = process.env.ST_BASE_URL;
-const compatPort = Number(process.env.ST_E2E_COMPAT_PORT || 18100);
-const reactPort = Number(process.env.ST_E2E_REACT_PORT || 18101);
+const e2ePort = Number(process.env.ST_E2E_PORT || 18100);
 
 export default defineConfig({
     testDir: './tests/e2e',
@@ -47,39 +49,16 @@ export default defineConfig({
     workers: process.env.CI ? 2 : 4,
     reporter: 'list',
     use: {
+        baseURL: externalBaseURL || `http://127.0.0.1:${e2ePort}`,
         trace: 'retain-on-failure',
         launchOptions: executablePath ? { executablePath } : undefined,
     },
-    projects: [
-        {
-            name: 'compat',
-            testMatch: ['compat/**/*.e2e.ts', 'shared/**/*.e2e.ts'],
-            use: {
-                baseURL: externalBaseURL || `http://127.0.0.1:${compatPort}`,
-            },
-        },
-        {
-            name: 'react',
-            testMatch: ['react/**/*.e2e.ts', 'shared/**/*.e2e.ts'],
-            use: {
-                baseURL: externalBaseURL || `http://127.0.0.1:${reactPort}`,
-            },
-        },
-    ],
     webServer: externalBaseURL
         ? undefined
-        : [
-              {
-                  command: `pnpm exec tsx tests/e2e/helpers/run-e2e-server.ts --frontend compat --port ${compatPort}`,
-                  url: `http://127.0.0.1:${compatPort}/version`,
-                  reuseExistingServer: false,
-                  timeout: 30_000,
-              },
-              {
-                  command: `pnpm exec tsx tests/e2e/helpers/run-e2e-server.ts --frontend react --port ${reactPort}`,
-                  url: `http://127.0.0.1:${reactPort}/version`,
-                  reuseExistingServer: false,
-                  timeout: 30_000,
-              },
-          ],
+        : {
+              command: `pnpm exec tsx tests/e2e/helpers/run-e2e-server.ts --port ${e2ePort}`,
+              url: `http://127.0.0.1:${e2ePort}/version`,
+              reuseExistingServer: false,
+              timeout: 30_000,
+          },
 });

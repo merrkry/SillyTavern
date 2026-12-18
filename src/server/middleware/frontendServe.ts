@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type RequestHandler } from 'express';
-import type { FrontendMode } from '../core/constants.js';
 import { serverDirectory } from '../core/server-directory.js';
 
 export interface FrontendServeResult {
@@ -11,11 +10,11 @@ export interface FrontendServeResult {
 }
 
 /**
- * Creates middleware and resolves entry paths for serving the active frontend build
- * (`dist/client-compat` or `dist/client-react`) ahead of the `public/` static fallback.
+ * Creates middleware and resolves entry paths for serving the built frontend
+ * (`dist/client`) ahead of the `public/` static fallback.
  */
-export function createFrontendServeMiddleware(frontendMode: FrontendMode): FrontendServeResult {
-    const distDir = path.join(serverDirectory, 'dist', frontendMode === 'react' ? 'client-react' : 'client-compat');
+export function createFrontendServeMiddleware(): FrontendServeResult {
+    const distDir = path.join(serverDirectory, 'dist', 'client');
 
     const builtIndexHtmlPath = path.join(distDir, 'index.html');
     const fallbackIndexHtmlPath = path.join(serverDirectory, 'public', 'index.html');

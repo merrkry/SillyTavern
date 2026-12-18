@@ -49,7 +49,7 @@ export default defineConfig({
         ],
     },
     build: {
-        outDir: path.resolve(rootDir, 'dist/client-compat'),
+        outDir: path.resolve(rootDir, 'dist/client'),
         emptyOutDir: true,
         target: 'es2022',
         sourcemap: false,
