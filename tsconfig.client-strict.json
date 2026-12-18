@@ -18,9 +18,14 @@
   },
   "include": [
     "src/shared/**/*.ts",
+    "src/client/lib.ts",
     "src/client/core/**/*.ts",
     "src/client/core/**/*.d.ts",
+    "src/client/scripts/constants.ts",
+    "src/client/scripts/events.ts",
+    "src/client/scripts/f-localStorage.ts",
     "src/client/scripts/instruct-mode.ts",
+    "src/client/scripts/request-compression.ts",
     "src/client/scripts/textgen-settings.ts"
   ],
   "exclude": [

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { computeRegexScriptsSignature, FormatCache, MessageDepthIndex } from '../../src/client/core/format-cache.js';
 import { LruCache } from '../../src/client/core/lru-cache.js';
+import { formatting_stage, hook_order, MessageFormatterEngine } from '../../src/client/core/message-formatter.js';
 import {
     collectActiveExtensionPromptDepths,
     getMaxExtensionPromptDepth,
@@ -18,8 +19,23 @@ import {
     sanitizeRegexMacroValue,
     shouldRunRegexScript,
 } from '../../src/client/core/regex-engine.js';
+import {
+    calculateSmoothStreamDelay,
+    NOT_PRIMARY_SWIPE,
+    SseFrameParser,
+    splitSmoothStreamPayload,
+} from '../../src/client/core/sse-parser.js';
 import { decodeCustomStyleTags, encodeCustomStyleTags } from '../../src/client/core/style-tags.js';
 import { guesstimateTokenCount, TokenCountCache } from '../../src/client/core/token-cache.js';
+import {
+    addVariableValue,
+    evalBooleanRule,
+    isFalseBoolean,
+    isTrueBoolean,
+    readVariable,
+    resolveBooleanOperand,
+    writeVariable,
+} from '../../src/client/core/variable-store.js';
 import {
     evaluateSelectiveLogic,
     isValidDelimitedRegex,
@@ -352,5 +368,188 @@ describe('style-tags', () => {
         const breakoutInput = `<custom-style>${encodeURIComponent('.a { content: "</style>"; }')}</custom-style>`;
         const escaped = decodeCustomStyleTags(breakoutInput, { prefix: '.mes_text ', mediaAllowed: false });
         expect(escaped).toContain('<\\/style>');
+    });
+});
+
+describe('sse-parser', () => {
+    it('parses chunked CRLF/LF SSE frames, ignores comment lines, and tracks lastEventId', () => {
+        const parser = new SseFrameParser();
+        const firstBatch = parser.push(
+            ': OPENROUTER PROCESSING\r\n:data:ignored\r\nid: 42\r\nevent: delta\r\ndata: line1\r\ndata: line2\r\n\r\ndata: partial',
+        );
+        expect(firstBatch).toEqual([
+            {
+                type: 'delta',
+                data: 'line1\nline2',
+                lastEventId: '42',
+            },
+        ]);
+
+        const secondBatch = parser.push(' tail\n\n');
+        expect(secondBatch).toEqual([
+            {
+                type: 'message',
+                data: 'partial tail',
+                lastEventId: '42',
+            },
+        ]);
+
+        // Trailing buffered frame without final double newline is emitted on flush()
+        expect(parser.push('data: final')).toEqual([]);
+        expect(parser.flush()).toEqual([
+            {
+                type: 'message',
+                data: 'final',
+                lastEventId: '42',
+            },
+        ]);
+    });
+
+    it('splits OpenAI, Claude, and Gemini payloads per character without mutating the input', () => {
+        const openaiPayload = {
+            id: 'cmpl-1',
+            choices: [{ index: 0, delta: { reasoning_content: 'hi', content: '!' } }],
+        };
+        const openaiChunks = [...splitSmoothStreamPayload(openaiPayload)];
+        expect(openaiChunks.map((c) => c.chunk)).toEqual(['h', 'i']);
+        expect(openaiChunks.every((c) => c.reasoning === true)).toBe(true);
+        const firstChoices = openaiChunks[0]?.data.choices as Array<{ delta: { content: string } }> | undefined;
+        const secondChoices = openaiChunks[1]?.data.choices as Array<{ delta: { content: string } }> | undefined;
+        expect(firstChoices?.[0]?.delta.content).toBe('');
+        expect(secondChoices?.[0]?.delta.content).toBe('!');
+        expect(openaiPayload.choices[0]?.delta.reasoning_content).toBe('hi');
+
+        const geminiPayload = {
+            candidates: [
+                {
+                    index: 0,
+                    content: {
+                        parts: [
+                            { text: 'ab', thought: true },
+                            { text: 'c', thought: false },
+                        ],
+                    },
+                },
+            ],
+        };
+        const geminiChunks = [...splitSmoothStreamPayload(geminiPayload)];
+        expect(geminiChunks.map((c) => ({ chunk: c.chunk, reasoning: c.reasoning }))).toEqual([
+            { chunk: 'a', reasoning: true },
+            { chunk: 'b\n\n', reasoning: true },
+            { chunk: 'c', reasoning: false },
+        ]);
+        expect(geminiPayload.candidates[0]?.content.parts[0]?.text).toBe('ab');
+
+        // Non-primary OpenAI swipe throws with NOT_PRIMARY_SWIPE cause
+        let caughtCause: unknown;
+        try {
+            Array.from(splitSmoothStreamPayload({ choices: [{ index: 1, delta: { content: 'x' } }] }));
+        } catch (error) {
+            caughtCause = error instanceof Error ? error.cause : undefined;
+        }
+        expect(caughtCause).toBe(NOT_PRIMARY_SWIPE);
+
+        expect(calculateSmoothStreamDelay('', 50)).toBe(0);
+        expect(calculateSmoothStreamDelay('.', 50)).toBeGreaterThan(calculateSmoothStreamDelay('a', 50));
+    });
+});
+
+describe('variable-store', () => {
+    it('reads, writes, indexes, and adds numeric, string, and JSON array variables', () => {
+        const store: Record<string, unknown> = {};
+        writeVariable(store, 'count', '10');
+        expect(readVariable(store, 'count')).toBe(10);
+
+        expect(addVariableValue(store, 'count', '5')).toEqual({ value: 15, updated: true });
+        expect(readVariable(store, 'count')).toBe(15);
+
+        writeVariable(store, 'bag', 'apple', { index: 0 });
+        expect(readVariable(store, 'bag', { index: 0 })).toBe('apple');
+        expect(addVariableValue(store, 'bag', 'banana')).toEqual({
+            value: ['apple', 'banana'],
+            updated: true,
+        });
+
+        writeVariable(store, 'obj', '42', { index: 'score', as: 'number' }, (v, type) =>
+            type === 'number' ? Number(v) : v,
+        );
+        expect(readVariable(store, 'obj', { index: 'score' })).toBe(42);
+    });
+
+    it('resolves boolean operands and evaluates unary, numeric, and string rules', () => {
+        const lookup = {
+            hasScope: (k: string) => k === 'scoped',
+            getScope: () => 20,
+            hasLocal: (k: string) => k === 'localFlag',
+            getLocal: () => 'on',
+            hasGlobal: (k: string) => k === 'globalText',
+            getGlobal: () => 'Hello World',
+        };
+
+        expect(resolveBooleanOperand('42', lookup)).toBe(42);
+        expect(resolveBooleanOperand('scoped', lookup)).toBe(20);
+        expect(resolveBooleanOperand('localFlag', lookup)).toBe('on');
+        expect(resolveBooleanOperand('globalText', lookup)).toBe('Hello World');
+        expect(resolveBooleanOperand('literal', lookup)).toBe('literal');
+
+        expect(isTrueBoolean('TRUE')).toBe(true);
+        expect(isFalseBoolean('Off')).toBe(true);
+        expect(evalBooleanRule(undefined, 'on', undefined)).toBe(true);
+        expect(evalBooleanRule('not', 'off', undefined)).toBe(true);
+        expect(evalBooleanRule('gt', 10, 5)).toBe(true);
+        expect(evalBooleanRule('in', 12345, 234)).toBe(true);
+        expect(evalBooleanRule('in', 'Hello World', 'world')).toBe(true);
+        expect(evalBooleanRule('nin', 'Hello', 'xyz')).toBe(true);
+    });
+});
+
+describe('MessageFormatterEngine', () => {
+    it('maintains stable priority order, isolates hook failures, and freezes context', () => {
+        const engine = new MessageFormatterEngine();
+        const base = {
+            ch_name: 'Alice',
+            isSystem: false,
+            isUser: false,
+            messageId: 1,
+            isReasoning: false,
+        };
+
+        expect(() => engine.addHook('nope' as unknown as () => string)).toThrow(TypeError);
+        expect(() => engine.addHook((async (m: string) => m) as unknown as () => string)).toThrow(TypeError);
+        expect(() =>
+            engine.addHook((m) => m, { stage: 'invalid' as unknown as typeof formatting_stage.AFTER_MARKDOWN }),
+        ).toThrow(RangeError);
+
+        const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+        engine.addHook((m) => `${m}[late]`, { stage: formatting_stage.AFTER_REGEX, order: hook_order.LATE });
+        engine.addHook(
+            (m, ctx) => {
+                expect(Object.isFrozen(ctx)).toBe(true);
+                expect(ctx.stage).toBe(formatting_stage.AFTER_REGEX);
+                return `${m}[early1]`;
+            },
+            { stage: formatting_stage.AFTER_REGEX, order: hook_order.EARLY },
+        );
+        engine.addHook((m) => `${m}[early2]`, { stage: formatting_stage.AFTER_REGEX, order: hook_order.EARLY });
+        engine.addHook(
+            () => {
+                throw new Error('boom');
+            },
+            { stage: formatting_stage.AFTER_REGEX, order: hook_order.NORMAL },
+        );
+        engine.addHook((() => 123) as unknown as () => string, {
+            stage: formatting_stage.AFTER_REGEX,
+            order: hook_order.NORMAL,
+        });
+
+        const output = engine.runStage(formatting_stage.AFTER_REGEX, 'msg', base);
+        expect(output).toBe('msg[early1][early2][late]');
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        expect(errSpy).toHaveBeenCalledTimes(1);
+
+        warnSpy.mockRestore();
+        errSpy.mockRestore();
     });
 });

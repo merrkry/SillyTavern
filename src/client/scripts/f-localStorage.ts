@@ -3,32 +3,36 @@
 /**
  * @deprecated THIS FUNCTION IS OBSOLETE. DO NOT USE
  */
-export function SaveLocal(target, val) {
+export function SaveLocal(target: string, val: string): void {
     localStorage.setItem(target, val);
-    console.debug('SaveLocal -- ' + target + ' : ' + val);
+    console.debug(`SaveLocal -- ${target} : ${val}`);
 }
+
 /**
  * @deprecated THIS FUNCTION IS OBSOLETE. DO NOT USE
  */
-export function LoadLocal(target) {
-    console.debug('LoadLocal -- ' + target);
+export function LoadLocal(target: string): string | null {
+    console.debug(`LoadLocal -- ${target}`);
     return localStorage.getItem(target);
 }
+
 /**
  * @deprecated THIS FUNCTION IS OBSOLETE. DO NOT USE
  */
-export function LoadLocalBool(target) {
-    let result = localStorage.getItem(target) === 'true';
-    return result;
+export function LoadLocalBool(target: string): boolean {
+    return localStorage.getItem(target) === 'true';
 }
+
 /**
  * @deprecated THIS FUNCTION IS OBSOLETE. DO NOT USE
  */
-export function CheckLocal() {
+export function CheckLocal(): void {
     console.log('----------local storage---------');
-    var i;
-    for (i = 0; i < localStorage.length; i++) {
-        console.log(localStorage.key(i) + ' : ' + localStorage.getItem(localStorage.key(i)));
+    for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key !== null) {
+            console.log(`${key} : ${localStorage.getItem(key)}`);
+        }
     }
     console.log('------------------------------');
 }
@@ -36,6 +40,9 @@ export function CheckLocal() {
 /**
  * @deprecated THIS FUNCTION IS OBSOLETE. DO NOT USE
  */
-export function ClearLocal() { localStorage.clear(); console.log('Removed All Local Storage'); }
+export function ClearLocal(): void {
+    localStorage.clear();
+    console.log('Removed All Local Storage');
+}
 
 /////////////////////////////////////////////////////////////////////////

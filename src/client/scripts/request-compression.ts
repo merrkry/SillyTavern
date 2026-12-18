@@ -1,15 +1,13 @@
-import { gzip } from '/lib.js';
+import { gzip } from '../lib.js';
 
-/**
- * @type {RequestCompressionConfig}
- *
- * @typedef {Object} RequestCompressionConfig
- * @property {boolean} enabled Whether request compression is enabled.
- * @property {number} minPayloadSize Minimum payload size in bytes to trigger compression.
- * @property {number} maxPayloadSize Hard upper payload size limit for compression.
- * @property {number} timeout Timeout for request compression in milliseconds.
- */
-const requestCompressionConfig = {
+export interface RequestCompressionConfig {
+    enabled: boolean;
+    minPayloadSize: number;
+    maxPayloadSize: number;
+    timeout: number;
+}
+
+const requestCompressionConfig: RequestCompressionConfig = {
     enabled: false,
     minPayloadSize: 0,
     maxPayloadSize: 0,
@@ -18,20 +16,19 @@ const requestCompressionConfig = {
 
 /**
  * Sets the configuration for request compression from the server.
- * @param {RequestCompressionConfig} config Configuration object for request compression
  */
-export function setRequestCompressionConfig(config) {
-    Object.assign(requestCompressionConfig, (config ?? {}));
+export function setRequestCompressionConfig(config?: Partial<RequestCompressionConfig> | null): void {
+    Object.assign(requestCompressionConfig, config ?? {});
 }
 
-/**
- * Compresses a Uint8Array using gzip.
- * @param {Uint8Array<ArrayBuffer>} input Uint8Array to compress
- * @returns {{ promise: Promise<Uint8Array<ArrayBuffer>>, terminate: () => void }} Gzip-compressed Uint8Array promise and a terminate function.
- */
-function gzipBuffer(input) {
-    let terminate = () => {};
-    const promise = new Promise((resolve, reject) => {
+const noop = (): void => {};
+
+function gzipBuffer(input: Uint8Array<ArrayBuffer>): {
+    promise: Promise<Uint8Array<ArrayBuffer>>;
+    terminate: () => void;
+} {
+    let terminate: () => void = noop;
+    const promise = new Promise<Uint8Array<ArrayBuffer>>((resolve, reject) => {
         try {
             terminate = gzip(input, (error, compressed) => {
                 if (error) {
@@ -48,18 +45,9 @@ function gzipBuffer(input) {
     return { promise, terminate };
 }
 
-/**
- * Wraps a promise with a timeout, rejecting if the promise does not settle within the specified time.
- * Note: timeout does not cancel the underlying compression task; it only stops waiting for it.
- * @param {Promise<T>} promise Promise to wrap with a timeout
- * @param {number} timeoutMs Timeout in milliseconds
- * @param {string} label Used for error message if timeout occurs
- * @returns {Promise<T>} Resolves with the original promise's value if it settles in time, otherwise rejects with a timeout error
- * @template T Type of the promise's resolved value
- */
-async function withTimeout(promise, timeoutMs, label) {
-    let timeoutId = null;
-    const timeoutPromise = new Promise((_, reject) => {
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    const timeoutPromise = new Promise<never>((_, reject) => {
         timeoutId = setTimeout(() => reject(new Error(`${label}_timeout`)), timeoutMs);
     });
 
@@ -74,15 +62,12 @@ async function withTimeout(promise, timeoutMs, label) {
 
 /**
  * Compresses a fetch request using gzip when supported and worthwhile.
- * Compression is skipped when feature-toggle is disabled, body is too small,
- * body is not a string, or compression fails/timeouts.
- *
- * @param {RequestInit} request fetch request parameters
- * @returns {Promise<RequestInit>} A request init object that may include gzip-compressed body
+ * Compression is skipped when disabled, body is too small/large,
+ * body is not a string, or compression fails/times out.
  */
-export async function compressRequest(request) {
-    const plainRequest = { ...request };
-    const requestBody = plainRequest?.body;
+export async function compressRequest(request: RequestInit): Promise<RequestInit> {
+    const plainRequest: RequestInit = { ...request };
+    const requestBody = plainRequest.body;
 
     if (!requestCompressionConfig.enabled) {
         return plainRequest;
@@ -105,11 +90,7 @@ export async function compressRequest(request) {
     const { promise, terminate } = gzipBuffer(encodedBody);
 
     try {
-        const compressedBody = await withTimeout(
-            promise,
-            requestCompressionConfig.timeout,
-            'compress_fflate_gzip',
-        );
+        const compressedBody = await withTimeout(promise, requestCompressionConfig.timeout, 'compress_fflate_gzip');
 
         if (!compressedBody || compressedBody.byteLength >= bodySize) {
             return plainRequest;

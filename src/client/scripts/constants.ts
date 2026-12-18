@@ -33,14 +33,7 @@ export const VIDEO_EXTENSIONS = ['mp4', 'avi', 'mov', 'wmv', 'flv', 'webm', '3gp
 /**
  * Known generation triggers that can be passed to Generate function.
  */
-export const GENERATION_TYPE_TRIGGERS = [
-    'normal',
-    'continue',
-    'impersonate',
-    'swipe',
-    'regenerate',
-    'quiet',
-];
+export const GENERATION_TYPE_TRIGGERS = ['normal', 'continue', 'impersonate', 'swipe', 'regenerate', 'quiet'];
 
 /**
  * Known injection IDs and helper functions for system extensions handling.
@@ -49,23 +42,46 @@ export const inject_ids = {
     STORY_STRING: '__STORY_STRING__',
     QUIET_PROMPT: 'QUIET_PROMPT',
     DEPTH_PROMPT: 'DEPTH_PROMPT',
-    DEPTH_PROMPT_INDEX: (index) => `DEPTH_PROMPT_${index}`,
+    DEPTH_PROMPT_INDEX: (index: number | string): string => `DEPTH_PROMPT_${index}`,
     CUSTOM_WI_DEPTH: 'customDepthWI',
-    CUSTOM_WI_DEPTH_ROLE: (depth, role) => `customDepthWI_${depth}_${role}`,
-    CUSTOM_WI_OUTLET: (key) => `customWIOutlet_${key}`,
+    CUSTOM_WI_DEPTH_ROLE: (depth: number | string, role: number | string): string => `customDepthWI_${depth}_${role}`,
+    CUSTOM_WI_OUTLET: (key: string): string => `customWIOutlet_${key}`,
 };
 
 export const COMETAPI_IGNORE_PATTERNS = [
     // Image generation models
-    'dall-e', 'dalle', 'midjourney', 'mj_', 'stable-diffusion', 'sd-',
-    'flux-', 'playground-v', 'ideogram', 'recraft-', 'black-forest-labs',
-    '/recraft-v3', 'recraftv3', 'stability-ai/', 'sdxl',
+    'dall-e',
+    'dalle',
+    'midjourney',
+    'mj_',
+    'stable-diffusion',
+    'sd-',
+    'flux-',
+    'playground-v',
+    'ideogram',
+    'recraft-',
+    'black-forest-labs',
+    '/recraft-v3',
+    'recraftv3',
+    'stability-ai/',
+    'sdxl',
     // Audio generation models
-    'suno_', 'tts', 'whisper',
+    'suno_',
+    'tts',
+    'whisper',
     // Video generation models
-    'runway', 'luma_', 'luma-', 'veo', 'kling_', 'minimax_video', 'hunyuan-t1',
+    'runway',
+    'luma_',
+    'luma-',
+    'veo',
+    'kling_',
+    'minimax_video',
+    'hunyuan-t1',
     // Utility models
-    'embedding', 'search-gpts', 'files_retrieve', 'moderation',
+    'embedding',
+    'search-gpts',
+    'files_retrieve',
+    'moderation',
 ];
 
 /**
@@ -101,7 +117,7 @@ export const IMAGE_OVERSWIPE = {
  * @readonly
  */
 export const MEDIA_TYPE = {
-    getFromMime: (/** @type {string} */ mimeType) => {
+    getFromMime: (mimeType: string): string | null => {
         if (mimeType.startsWith('image/')) {
             return MEDIA_TYPE.IMAGE;
         }

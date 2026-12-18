@@ -12,6 +12,13 @@ import { SlashCommandEnumValue, enumTypes } from './slash-commands/SlashCommandE
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
 import { slashCommandReturnHelper } from './slash-commands/SlashCommandReturnHelper.js';
 import { SlashCommandScope } from './slash-commands/SlashCommandScope.js';
+import {
+    addVariableValue,
+    evalBooleanRule,
+    readVariable,
+    resolveBooleanOperand,
+    writeVariable,
+} from '../core/variable-store.js';
 import { isFalseBoolean, convertValueType, isTrueBoolean } from './utils.js';
 
 /** @typedef {import('./slash-commands/SlashCommandParser.js').NamedArguments} NamedArguments */
@@ -19,180 +26,52 @@ import { isFalseBoolean, convertValueType, isTrueBoolean } from './utils.js';
 
 const MAX_LOOPS = 100;
 
-export function getLocalVariable(name, args: Record<string, any> = {}) {
+function ensureLocalVariables(): Record<string, unknown> {
     const metadata = chat_metadata as ChatMetadata;
     if (!metadata.variables) {
         metadata.variables = {};
     }
+    return metadata.variables;
+}
 
-    let localVariable = metadata?.variables[args.key ?? name];
-    if (args.index !== undefined) {
-        try {
-            localVariable = JSON.parse(localVariable);
-            const numIndex = Number(args.index);
-            if (Number.isNaN(numIndex)) {
-                localVariable = localVariable[args.index];
-            } else {
-                localVariable = localVariable[Number(args.index)];
-            }
-            if (typeof localVariable == 'object') {
-                localVariable = JSON.stringify(localVariable);
-            }
-        } catch {
-            // that didn't work
-        }
-    }
+function getGlobalVariablesStore(): Record<string, unknown> {
+    return extension_settings.variables.global;
+}
 
-    return (localVariable?.trim?.() === '' || isNaN(Number(localVariable))) ? (localVariable || '') : Number(localVariable);
+export function getLocalVariable(name, args: Record<string, any> = {}) {
+    return readVariable(ensureLocalVariables(), name, args);
 }
 
 export function setLocalVariable(name, value, args: Record<string, any> = {}) {
-    if (!name) {
-        throw new Error('Variable name cannot be empty or undefined.');
-    }
-
-    const metadata = chat_metadata as ChatMetadata;
-    if (!metadata.variables) {
-        metadata.variables = {};
-    }
-
-    if (args.index !== undefined) {
-        try {
-            let localVariable = JSON.parse(metadata.variables[name] ?? 'null');
-            const numIndex = Number(args.index);
-            if (Number.isNaN(numIndex)) {
-                if (localVariable === null) {
-                    localVariable = {};
-                }
-                localVariable[args.index] = convertValueType(value, args.as);
-            } else {
-                if (localVariable === null) {
-                    localVariable = [];
-                }
-                localVariable[numIndex] = convertValueType(value, args.as);
-            }
-            metadata.variables[name] = JSON.stringify(localVariable);
-        } catch {
-            // that didn't work
-        }
-    } else {
-        metadata.variables[name] = value;
-    }
+    const written = writeVariable(ensureLocalVariables(), name, value, args, convertValueType);
     saveMetadataDebounced();
-    return value;
+    return written;
 }
 
 export function getGlobalVariable(name, args: Record<string, any> = {}) {
-    let globalVariable = extension_settings.variables.global[args.key ?? name];
-    if (args.index !== undefined) {
-        try {
-            globalVariable = JSON.parse(globalVariable);
-            const numIndex = Number(args.index);
-            if (Number.isNaN(numIndex)) {
-                globalVariable = globalVariable[args.index];
-            } else {
-                globalVariable = globalVariable[Number(args.index)];
-            }
-            if (typeof globalVariable == 'object') {
-                globalVariable = JSON.stringify(globalVariable);
-            }
-        } catch {
-            // that didn't work
-        }
-    }
-
-    return (globalVariable?.trim?.() === '' || isNaN(Number(globalVariable))) ? (globalVariable || '') : Number(globalVariable);
+    return readVariable(getGlobalVariablesStore(), name, args);
 }
 
 export function setGlobalVariable(name, value, args: Record<string, any> = {}) {
-    if (!name) {
-        throw new Error('Variable name cannot be empty or undefined.');
-    }
-
-    if (args.index !== undefined) {
-        try {
-            let globalVariable = JSON.parse(extension_settings.variables.global[name] ?? 'null');
-            const numIndex = Number(args.index);
-            if (Number.isNaN(numIndex)) {
-                if (globalVariable === null) {
-                    globalVariable = {};
-                }
-                globalVariable[args.index] = convertValueType(value, args.as);
-            } else {
-                if (globalVariable === null) {
-                    globalVariable = [];
-                }
-                globalVariable[numIndex] = convertValueType(value, args.as);
-            }
-            extension_settings.variables.global[name] = JSON.stringify(globalVariable);
-        } catch {
-            // that didn't work
-        }
-    } else {
-        extension_settings.variables.global[name] = value;
-    }
+    const written = writeVariable(getGlobalVariablesStore(), name, value, args, convertValueType);
     saveSettingsDebounced();
-    return value;
+    return written;
 }
 
 export function addLocalVariable(name, value) {
-    const currentValue = getLocalVariable(name) || 0;
-    try {
-        const parsedValue = JSON.parse(currentValue);
-        if (Array.isArray(parsedValue)) {
-            parsedValue.push(value);
-            setLocalVariable(name, JSON.stringify(parsedValue));
-            return parsedValue;
-        }
-    } catch {
-        // ignore non-array values
+    const result = addVariableValue(ensureLocalVariables(), name, value);
+    if (result.updated) {
+        saveMetadataDebounced();
     }
-    const increment = Number(value);
-
-    if (isNaN(increment) || isNaN(Number(currentValue))) {
-        const stringValue = String(currentValue || '') + value;
-        setLocalVariable(name, stringValue);
-        return stringValue;
-    }
-
-    const newValue = Number(currentValue) + increment;
-
-    if (isNaN(newValue)) {
-        return '';
-    }
-
-    setLocalVariable(name, newValue);
-    return newValue;
+    return result.value;
 }
 
 export function addGlobalVariable(name, value) {
-    const currentValue = getGlobalVariable(name) || 0;
-    try {
-        const parsedValue = JSON.parse(currentValue);
-        if (Array.isArray(parsedValue)) {
-            parsedValue.push(value);
-            setGlobalVariable(name, JSON.stringify(parsedValue));
-            return parsedValue;
-        }
-    } catch {
-        // ignore non-array values
+    const result = addVariableValue(getGlobalVariablesStore(), name, value);
+    if (result.updated) {
+        saveSettingsDebounced();
     }
-    const increment = Number(value);
-
-    if (isNaN(increment) || isNaN(Number(currentValue))) {
-        const stringValue = String(currentValue || '') + value;
-        setGlobalVariable(name, stringValue);
-        return stringValue;
-    }
-
-    const newValue = Number(currentValue) + increment;
-
-    if (isNaN(newValue)) {
-        return '';
-    }
-
-    setGlobalVariable(name, newValue);
-    return newValue;
+    return result.value;
 }
 
 export function incrementLocalVariable(name) {
@@ -442,46 +321,17 @@ export function existsGlobalVariable(name) {
  * @returns {{a: string | number, b: string | number?, rule: string}} Boolean operands
  */
 export function parseBooleanOperands(args) {
-    // Resolution order: numeric literal, local variable, global variable, string literal
-    /**
-     * @param {string} operand Boolean operand candidate
-     */
-    function getOperand(operand) {
-        if (operand === undefined) {
-            return undefined;
-        }
-        if (operand === '') {
-            return '';
-        }
+    const lookup = {
+        hasScope: (name: string) => Boolean(args._scope?.existsVariable(name)),
+        getScope: (name: string) => args._scope?.getVariable(name),
+        hasLocal: (name: string) => Boolean(existsLocalVariable(name)),
+        getLocal: (name: string) => getLocalVariable(name),
+        hasGlobal: (name: string) => Boolean(existsGlobalVariable(name)),
+        getGlobal: (name: string) => getGlobalVariable(name),
+    };
 
-        // Number parses spaces as 0, and parseFloat is weird
-        const operandNumber = typeof operand === 'string' && operand.trim().length ? Number(operand) : NaN;
-
-        if (!isNaN(operandNumber)) {
-            return operandNumber;
-        }
-
-        if (args._scope.existsVariable(operand)) {
-            const operandVariable = args._scope.getVariable(operand);
-            return operandVariable ?? '';
-        }
-
-        if (existsLocalVariable(operand)) {
-            const operandLocalVariable = getLocalVariable(operand);
-            return operandLocalVariable ?? '';
-        }
-
-        if (existsGlobalVariable(operand)) {
-            const operandGlobalVariable = getGlobalVariable(operand);
-            return operandGlobalVariable ?? '';
-        }
-
-        const stringLiteral = String(operand);
-        return stringLiteral || '';
-    }
-
-    const left = getOperand(args.a ?? args.left ?? args.first ?? args.x);
-    const right = getOperand(args.b ?? args.right ?? args.second ?? args.y);
+    const left = resolveBooleanOperand(args.a ?? args.left ?? args.first ?? args.x, lookup);
+    const right = resolveBooleanOperand(args.b ?? args.right ?? args.second ?? args.y, lookup);
     const rule = args.rule;
 
     return { a: left, b: right, rule };
@@ -496,72 +346,7 @@ export function parseBooleanOperands(args) {
  * @returns {boolean} True if the rule yields true, false otherwise
  */
 export function evalBoolean(rule, a, b) {
-    if (a === undefined) {
-        throw new Error('Left operand is not provided');
-    }
-
-    // If right-hand side was not provided, whe just check if the left side is truthy
-    if (b === undefined) {
-        switch (rule) {
-            case undefined:
-            case 'not': {
-                const resultOnTruthy = rule !== 'not';
-                if (isTrueBoolean(String(a))) return resultOnTruthy;
-                if (isFalseBoolean(String(a))) return !resultOnTruthy;
-                return a ? resultOnTruthy : !resultOnTruthy;
-            }
-            default:
-                throw new Error(`Unknown boolean comparison rule for truthy check. If right operand is not provided, the rule must not provided or be 'not'. Provided: ${rule}`);
-        }
-    }
-
-    // If no rule was provided, we are implicitly using 'eq', as defined for the slash commands
-    rule ??= 'eq';
-
-    if (typeof a === 'number' && typeof b === 'number') {
-        // only do numeric comparison if both operands are numbers
-        const aNumber = Number(a);
-        const bNumber = Number(b);
-
-        switch (rule) {
-            case 'gt':
-                return aNumber > bNumber;
-            case 'gte':
-                return aNumber >= bNumber;
-            case 'lt':
-                return aNumber < bNumber;
-            case 'lte':
-                return aNumber <= bNumber;
-            case 'eq':
-                return aNumber === bNumber;
-            case 'neq':
-                return aNumber !== bNumber;
-            case 'in':
-            case 'nin':
-                // Fall through to string comparison. Otherwise you could not check if 12345 contains 45 for example.
-                console.debug(`Boolean comparison rule '${rule}' is not supported for type number. Falling back to string comparison.`);
-                break;
-            default:
-                throw new Error(`Unknown boolean comparison rule for type number. Accepted: gt, gte, lt, lte, eq, neq. Provided: ${rule}`);
-        }
-    }
-
-    // otherwise do case-insensitive string comparsion, stringify non-strings
-    let aString = (typeof a === 'string') ? a.toLowerCase() : JSON.stringify(a).toLowerCase();
-    let bString = (typeof b === 'string') ? b.toLowerCase() : JSON.stringify(b).toLowerCase();
-
-    switch (rule) {
-        case 'in':
-            return aString.includes(bString);
-        case 'nin':
-            return !aString.includes(bString);
-        case 'eq':
-            return aString === bString;
-        case 'neq':
-            return aString !== bString;
-        default:
-            throw new Error(`Unknown boolean comparison rule for type string. Accepted: in, nin, eq, neq. Provided: ${rule}`);
-    }
+    return evalBooleanRule(rule, a, b);
 }
 
 /**
