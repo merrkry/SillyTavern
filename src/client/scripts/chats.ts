@@ -1,6 +1,7 @@
 // Move chat functions here from script.js (eventually)
 
-import { Popper, css, DOMPurify } from '../lib.js';
+import { Popper, DOMPurify } from '../lib.js';
+import { decodeCustomStyleTags, encodeCustomStyleTags } from '../core/style-tags.js';
 import {
     addCopyToCodeBlocks,
     appendMediaToMessage,
@@ -534,36 +535,7 @@ export async function appendFileContent(message, messageText) {
  * @copyright https://github.com/kwaroran/risuAI
  */
 export function encodeStyleTags(text) {
-    const styleRegex = /<style>(.+?)<\/style>/gims;
-    return text.replaceAll(styleRegex, (_, match) => {
-        return `<custom-style>${encodeURIComponent(match)}</custom-style>`;
-    });
-}
-
-const STYLE_DECODE_CACHE_MAX_SIZE = 500;
-const decodedStyleCache = new Map<string, string>();
-const PSEUDO_SELECTOR_REGEX = /:(has|not|where|is|matches|any)\(([^)]+)\)/g;
-
-function getCachedDecodedStyle(key: string): string | undefined {
-    const cached = decodedStyleCache.get(key);
-    if (cached !== undefined) {
-        // Refresh entry recency for LRU eviction.
-        decodedStyleCache.delete(key);
-        decodedStyleCache.set(key, cached);
-    }
-    return cached;
-}
-
-function setCachedDecodedStyle(key: string, value: string): void {
-    if (decodedStyleCache.has(key)) {
-        decodedStyleCache.delete(key);
-    } else if (decodedStyleCache.size >= STYLE_DECODE_CACHE_MAX_SIZE) {
-        const oldestKey = decodedStyleCache.keys().next().value;
-        if (oldestKey !== undefined) {
-            decodedStyleCache.delete(oldestKey);
-        }
-    }
-    decodedStyleCache.set(key, value);
+    return encodeCustomStyleTags(text);
 }
 
 /**
@@ -575,89 +547,9 @@ function setCachedDecodedStyle(key: string, value: string): void {
  * @copyright https://github.com/kwaroran/risuAI
  */
 export function decodeStyleTags(text, { prefix } = { prefix: '.mes_text ' }) {
-    if (!text || !text.includes('<custom-style>')) {
-        return text;
-    }
-
-    const styleDecodeRegex = /<custom-style>(.+?)<\/custom-style>/gms;
-    const mediaAllowed = isExternalMediaAllowed();
-
-    function sanitizeRule(rule) {
-        if (Array.isArray(rule.selectors)) {
-            for (let i = 0; i < rule.selectors.length; i++) {
-                const selector = rule.selectors[i];
-                if (selector) {
-                    rule.selectors[i] = prefix + sanitizeSelector(selector);
-                }
-            }
-        }
-        if (!mediaAllowed && Array.isArray(rule.declarations) && rule.declarations.length > 0) {
-            rule.declarations = rule.declarations.filter(declaration => !declaration.value.includes('://'));
-        }
-    }
-
-    function sanitizeSelector(selector) {
-        // First, sanitize any nested selectors within pseudo-classes
-        selector = selector.replace(PSEUDO_SELECTOR_REGEX, (_match, pseudoClass, content) => {
-            // Recursively sanitize the content within the pseudo-class
-            const sanitizedContent = sanitizeSimpleSelector(content);
-            return `:${pseudoClass}(${sanitizedContent})`;
-        });
-
-        // Then sanitize the main selector parts
-        return sanitizeSimpleSelector(selector);
-    }
-
-    function sanitizeSimpleSelector(selector) {
-        // Split by spaces but preserve complex selectors
-        return selector.split(/\s+/).map((part) => {
-            // Handle class selectors, but preserve pseudo-classes and other complex parts
-            return part.replace(/\.([\w-]+)/g, (match, className) => {
-                // Don't modify if it's already prefixed with 'custom-'
-                if (className.startsWith('custom-')) {
-                    return match;
-                }
-                return `.custom-${className}`;
-            });
-        }).join(' ');
-    }
-
-    function sanitizeRuleSet(ruleSet) {
-        if (Array.isArray(ruleSet.selectors) || Array.isArray(ruleSet.declarations)) {
-            sanitizeRule(ruleSet);
-        }
-
-        if (Array.isArray(ruleSet.rules)) {
-            ruleSet.rules = ruleSet.rules.filter(rule => rule.type !== 'import');
-
-            for (const mediaRule of ruleSet.rules) {
-                sanitizeRuleSet(mediaRule);
-            }
-        }
-    }
-
-    return text.replaceAll(styleDecodeRegex, (_, style) => {
-        const cacheKey = `${prefix}\0${mediaAllowed ? '1' : '0'}\0${style}`;
-        const cached = getCachedDecodedStyle(cacheKey);
-        if (cached !== undefined) {
-            return cached;
-        }
-
-        try {
-            let styleCleaned = decodeURIComponent(style).replaceAll(/<br\/>/g, '');
-            const ast = css.parse(styleCleaned);
-            const sheet = ast?.stylesheet;
-            if (sheet) {
-                sanitizeRuleSet(ast.stylesheet);
-            }
-            // The CSS is placed into HTML as text, so it must not be able to end the style element
-            const styleText = css.stringify(ast).replace(/<\//g, '<\\/');
-            const rendered = `<style>${styleText}</style>`;
-            setCachedDecodedStyle(cacheKey, rendered);
-            return rendered;
-        } catch (error) {
-            return `CSS ERROR: ${error}`;
-        }
+    return decodeCustomStyleTags(text, {
+        prefix,
+        mediaAllowed: isExternalMediaAllowed(),
     });
 }
 

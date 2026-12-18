@@ -11,6 +11,14 @@ import {
     hasVisibleReasoning,
     parseReasoningBlock,
 } from '../../src/client/core/reasoning-parser.js';
+import {
+    CompiledRegexCache,
+    executeRegexScript,
+    REGEX_PLACEMENT,
+    sanitizeRegexMacroValue,
+    shouldRunRegexScript,
+} from '../../src/client/core/regex-engine.js';
+import { decodeCustomStyleTags, encodeCustomStyleTags } from '../../src/client/core/style-tags.js';
 import { guesstimateTokenCount, TokenCountCache } from '../../src/client/core/token-cache.js';
 import {
     evaluateSelectiveLogic,
@@ -279,5 +287,70 @@ describe('TokenCountCache and guesstimateTokenCount', () => {
         restored.hydrate(serialized);
         expect(restored.get('k4')).toBe(8);
         expect(guesstimateTokenCount('hello world')).toBeGreaterThan(0);
+    });
+});
+
+describe('regex-engine', () => {
+    it('filters scripts by mode, edit flag, placement, and depth bounds', () => {
+        const script = {
+            findRegex: '/hello/gi',
+            placement: [REGEX_PLACEMENT.AI_OUTPUT],
+            markdownOnly: true,
+            runOnEdit: false,
+            minDepth: 1,
+            maxDepth: 5,
+        };
+
+        expect(shouldRunRegexScript(script, REGEX_PLACEMENT.AI_OUTPUT, { isMarkdown: true, depth: 2 })).toBe(true);
+        expect(shouldRunRegexScript(script, REGEX_PLACEMENT.AI_OUTPUT, { isMarkdown: false, depth: 2 })).toBe(false);
+        expect(
+            shouldRunRegexScript(script, REGEX_PLACEMENT.AI_OUTPUT, { isMarkdown: true, isEdit: true, depth: 2 }),
+        ).toBe(false);
+        expect(shouldRunRegexScript(script, REGEX_PLACEMENT.AI_OUTPUT, { isMarkdown: true, depth: 0 })).toBe(false);
+        expect(shouldRunRegexScript(script, REGEX_PLACEMENT.AI_OUTPUT, { isMarkdown: true, depth: 6 })).toBe(false);
+        expect(shouldRunRegexScript(script, REGEX_PLACEMENT.USER_INPUT, { isMarkdown: true, depth: 2 })).toBe(false);
+    });
+
+    it('preserves $0 alongside numbered and named capture groups and applies trimStrings', () => {
+        const cache = new CompiledRegexCache(16);
+        const out = executeRegexScript(
+            {
+                findRegex: '/\\[(?<tag>\\w+):(\\w+)\\]/g',
+                replaceString: '$2|{{match}}|$<tag>',
+                trimStrings: ['_'],
+            },
+            'prefix [hero:a_b] suffix',
+            {
+                substituteFind: (pattern) => pattern,
+                compileRegex: (pattern) => cache.get(pattern),
+                substituteTrim: (v) => v,
+                substituteReplace: (v) => v,
+            },
+        );
+
+        expect(out).toBe('prefix ab|[hero:ab]|hero suffix');
+        expect(sanitizeRegexMacroValue('a.b\nc$')).toBe('a\\.b\\nc\\$');
+    });
+});
+
+describe('style-tags', () => {
+    it('scopes class selectors, strips @import, blocks external URLs when disabled, and escapes </style>', () => {
+        const input =
+            '<style>@import url("https://evil.example/a.css"); .card:has(.inner) { color: red; background: url("https://evil.example/bg.png"); }</style>';
+        const encoded = encodeCustomStyleTags(input);
+        expect(encoded).toContain('<custom-style>');
+
+        const blocked = decodeCustomStyleTags(encoded, { prefix: '.mes_text ', mediaAllowed: false });
+        expect(blocked).toContain('.mes_text .custom-card:has(.custom-inner)');
+        expect(blocked).toContain('color: red');
+        expect(blocked).not.toContain('@import');
+        expect(blocked).not.toContain('evil.example');
+
+        const allowed = decodeCustomStyleTags(encoded, { prefix: '.mes_text ', mediaAllowed: true });
+        expect(allowed).toContain('evil.example/bg.png');
+
+        const breakoutInput = `<custom-style>${encodeURIComponent('.a { content: "</style>"; }')}</custom-style>`;
+        const escaped = decodeCustomStyleTags(breakoutInput, { prefix: '.mes_text ', mediaAllowed: false });
+        expect(escaped).toContain('<\\/style>');
     });
 });
